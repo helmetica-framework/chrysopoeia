@@ -1,3 +1,36 @@
 = Install
 
-TODO: how to install it on a cluster.
+Chrysopoeia needs these on the cluster:
+
+* Flux's source-controller, helm-controller and image-reflector-controller. The image-reflector-controller needs a sidecar that serves the discovered tags, see `config/flux`.
+* cert-manager, for the webhook and metrics certificates.
+
+== With alembic
+
+xref:alembic::index.adoc[Alembic] renders chrysopoeia together with the rest of the framework and its Flux dependencies.
+This is how clusters are installed, and how xref:athanor::index.adoc[athanor] does it.
+
+== From the repository
+
+The kustomizations in `config/` install the pieces one by one:
+
+[source,bash]
+----
+kubectl apply -k config/flux     # Flux controllers with the tag-serving sidecar
+kubectl apply -k config/crd      # chrysopoeia's own CRDs
+kubectl apply -k config/default  # the controller in chrysopoeia-system
+----
+
+`config/default` deploys RBAC, the manager, its webhook and certificates, but not the CRDs.
+`config/proxy` adds the harness proxy in `chrysopoeia-proxy-system`, needed only for ``OperatorHarness``es.
+
+Chrysopoeia only watches ``ClaimDefinition``s in the namespace it runs in, `chrysopoeia-system` with `config/default`.
+Apply them there.
+
+To try it, `config/samples` holds a ClaimDefinition for podinfo, next to a sample DependencyGroup and OperatorHarness:
+
+[source,bash]
+----
+kubectl -n chrysopoeia-system apply -k config/samples
+kubectl get crds podinfos.v6.podinfo.helmetica-bundles.io
+----
