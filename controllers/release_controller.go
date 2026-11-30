@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"strings"
 	"time"
@@ -13,6 +15,8 @@ import (
 	helmv2 "github.com/fluxcd/helm-controller/api/v2"
 	fluxmeta "github.com/fluxcd/pkg/apis/meta"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
+	"go.yaml.in/yaml/v4"
+	"helm.sh/helm/v4/pkg/engine"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -45,6 +49,8 @@ type ReleaseController struct {
 
 	// GVK is the GroupVersionKind of the resource that this controller manages.
 	GVK schema.GroupVersionKind
+
+	SourceControllerHostnameOverride string
 }
 
 //+kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch;create;update;patch;delete
@@ -60,8 +66,12 @@ type ReleaseController struct {
 
 const InstanceCleanupFinalizer = "chrysopoeia.io/instance-cleanup"
 
-func NewReleaseController() DynamicReconciler {
-	return &ReleaseController{}
+func NewReleaseController(sourceControllerHostnameOverride string) func() DynamicReconciler {
+	return func() DynamicReconciler {
+		return &ReleaseController{
+			SourceControllerHostnameOverride: sourceControllerHostnameOverride,
+		}
+	}
 }
 
 func (r *ReleaseController) Reconcile(ctx context.Context, req reconcile.Request) (res ctrl.Result, err error) {
@@ -499,6 +509,47 @@ func (r *ReleaseController) ensureRelease(ctx context.Context, instance unstruct
 		return err
 	}
 
+	afs := sourcev1.OCIRepository{}
+	if err := r.Get(ctx, types.NamespacedName{Namespace: artifact.GetNamespace(), Name: artifact.GetName()}, &afs); err != nil {
+		return err
+	}
+	if afs.Status.URL == "" {
+		return nil
+	}
+	chart, err := fetchChart(ctx, afs.Status.URL, r.SourceControllerHostnameOverride)
+	if err != nil {
+		return err
+	}
+	var cv map[string]any
+	if len(revision.Spec.Values.Raw) > 0 {
+		if err := json.Unmarshal(revision.Spec.Values.Raw, &cv); err != nil {
+			return fmt.Errorf("failed to unmarshal values for pre-render: %w", err)
+		}
+	} else {
+		cv = make(map[string]any)
+	}
+	fmt.Printf("%#v", cv)
+	prerender, err := engine.Render(chart, cv)
+	if err != nil {
+		return fmt.Errorf("failed pre-render: %w", err)
+	}
+	for _, yml := range prerender {
+		loader, err := yaml.NewLoader(strings.NewReader(yml))
+		if err != nil {
+			return fmt.Errorf("failed pre-render: %w", err)
+		}
+		for {
+			var doc map[string]any
+			if err := loader.Load(&doc); err == io.EOF {
+				break
+			} else if err != nil {
+				return fmt.Errorf("failed to load pre-rendered yaml: %w", err)
+			}
+			obj := unstructured.Unstructured{Object: doc}
+			obj.GetObjectKind().GroupVersionKind()
+		}
+	}
+
 	crdStrategy := helmv2.Skip
 	if isProvider {
 		crdStrategy = helmv2.CreateReplace
@@ -604,6 +655,11 @@ func (r *ReleaseController) SetupDynamicControllerWithWatches(dynCtrl controller
 	}
 	if err := dynCtrl.Watch(source.TypedKind(mgr.GetCache(), &helmv2.HelmRelease{}, handler.TypedEnqueueRequestsFromMapFunc(func(ctx context.Context, hr *helmv2.HelmRelease) []reconcile.Request {
 		return mapFromClaimAnnotations(ctx, hr)
+	}))); err != nil {
+		return fmt.Errorf("failed to watch HelmRelease resource: %w", err)
+	}
+	if err := dynCtrl.Watch(source.TypedKind(mgr.GetCache(), &sourcev1.OCIRepository{}, handler.TypedEnqueueRequestsFromMapFunc(func(ctx context.Context, or *sourcev1.OCIRepository) []reconcile.Request {
+		return mapFromClaimAnnotations(ctx, or)
 	}))); err != nil {
 		return fmt.Errorf("failed to watch HelmRelease resource: %w", err)
 	}
