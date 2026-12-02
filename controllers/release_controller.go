@@ -13,9 +13,13 @@ import (
 	"time"
 
 	helmv2 "github.com/fluxcd/helm-controller/api/v2"
+	"github.com/fluxcd/pkg/apis/kustomize"
 	fluxmeta "github.com/fluxcd/pkg/apis/meta"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	"go.yaml.in/yaml/v4"
+	chartcommon "helm.sh/helm/v4/pkg/chart/common"
+	chartcommonutil "helm.sh/helm/v4/pkg/chart/common/util"
+	chartv2util "helm.sh/helm/v4/pkg/chart/v2/util"
 	"helm.sh/helm/v4/pkg/engine"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -37,6 +41,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
+	chrysopoeiainternalv1beta1 "github.com/helmetica-framework/chrysopoeia/api/internalv1beta1"
 	chrysopoeiav1 "github.com/helmetica-framework/chrysopoeia/api/v1"
 	chrysopoeiav1ac "github.com/helmetica-framework/chrysopoeia/api/v1/applyconfiguration/api/v1"
 	"github.com/helmetica-framework/chrysopoeia/pkg/claimdef"
@@ -520,34 +525,72 @@ func (r *ReleaseController) ensureRelease(ctx context.Context, instance unstruct
 	if err != nil {
 		return err
 	}
-	var cv map[string]any
+
+	vals := chart.Values
 	if len(revision.Spec.Values.Raw) > 0 {
-		if err := json.Unmarshal(revision.Spec.Values.Raw, &cv); err != nil {
+		revisionVals := make(map[string]any)
+		if err := json.Unmarshal(revision.Spec.Values.Raw, &revisionVals); err != nil {
 			return fmt.Errorf("failed to unmarshal values for pre-render: %w", err)
 		}
-	} else {
-		cv = make(map[string]any)
+		// revisionVals takes precedence
+		vals = chartcommonutil.CoalesceTables(revisionVals, vals)
 	}
-	fmt.Printf("%#v", cv)
-	prerender, err := engine.Render(chart, cv)
+
+	if err := chartv2util.ProcessDependencies(chart, vals); err != nil {
+		return fmt.Errorf("failed to process dependencies: %w", err)
+	}
+
+	renderVals, err := chartcommonutil.ToRenderValues(chart, vals, chartcommon.ReleaseOptions{
+		Name:      "placeholder",
+		Namespace: helmNSName,
+	}, chartcommon.DefaultCapabilities)
+	if err != nil {
+		return fmt.Errorf("failed to prepare values for pre-render: %w", err)
+	}
+
+	prerender, err := engine.Render(chart, renderVals)
 	if err != nil {
 		return fmt.Errorf("failed pre-render: %w", err)
 	}
-	for _, yml := range prerender {
+	errors := make(map[string]error, 0)
+	customHealthChecks := make([]chrysopoeiainternalv1beta1.CustomHealthCheck, 0)
+	for filename, yml := range prerender {
 		loader, err := yaml.NewLoader(strings.NewReader(yml))
 		if err != nil {
 			return fmt.Errorf("failed pre-render: %w", err)
 		}
-		for {
+		for i := 0; true; i++ {
 			var doc map[string]any
 			if err := loader.Load(&doc); err == io.EOF {
 				break
 			} else if err != nil {
-				return fmt.Errorf("failed to load pre-rendered yaml: %w", err)
+				errors[fmt.Sprintf("%s:%d", filename, i)] = err
+				continue
 			}
-			obj := unstructured.Unstructured{Object: doc}
-			obj.GetObjectKind().GroupVersionKind()
+
+			switch new(unstructured.Unstructured{Object: doc}).GetObjectKind().GroupVersionKind() {
+			case chrysopoeiainternalv1beta1.SchemeGroupVersion.WithKind("CustomHealthCheck"):
+				jsonRaw, err := json.Marshal(doc)
+				if err != nil {
+					return fmt.Errorf("failed to marshal YAML doc: %w", err)
+				}
+				var chc chrysopoeiainternalv1beta1.CustomHealthCheck
+				if err := json.Unmarshal(jsonRaw, &chc); err != nil {
+					return fmt.Errorf("failed to unmarshal YAML doc into CustomHealthCheck: %w", err)
+				}
+				customHealthChecks = append(customHealthChecks, chc)
+			}
 		}
+	}
+
+	var checks []kustomize.CustomHealthCheck
+	for _, chc := range customHealthChecks {
+		checks = append(checks, chc.Spec.Exprs...)
+	}
+
+	removeInternalPatch, err := deleteGVKKustomizationPatch(chrysopoeiainternalv1beta1.SchemeGroupVersion.WithKind("CustomHealthCheck"))
+	if err != nil {
+		return fmt.Errorf("failed to create patch for removing internal CustomHealthCheck: %w", err)
 	}
 
 	crdStrategy := helmv2.Skip
@@ -586,6 +629,12 @@ func (r *ReleaseController) ensureRelease(ctx context.Context, instance unstruct
 				},
 				CRDs: crdStrategy,
 			},
+			HealthCheckExprs: checks,
+			PostRenderers: []helmv2.PostRenderer{{
+				Kustomize: &helmv2.Kustomize{
+					Patches: []kustomize.Patch{removeInternalPatch},
+				},
+			}},
 		},
 	}
 	release.SetGroupVersionKind(helmv2.GroupVersion.WithKind("HelmRelease"))
@@ -789,4 +838,23 @@ func (r *ReleaseController) resolveGroupCRDs(ctx context.Context, refs []chrysop
 		}
 	}
 	return crds, nil
+}
+
+func deleteGVKKustomizationPatch(gvk schema.GroupVersionKind) (kustomize.Patch, error) {
+	patch := map[string]any{
+		"$patch":     "delete",
+		"apiVersion": gvk.GroupVersion().String(),
+		"kind":       gvk.Kind,
+		"metadata":   map[string]any{"name": "ignored"}, // placeholder only; selection comes from target
+	}
+
+	patchBytes, err := json.Marshal(patch)
+	if err != nil {
+		return kustomize.Patch{}, fmt.Errorf("failed to marshal delete patch for GVK %s: %w", gvk.String(), err)
+	}
+
+	return kustomize.Patch{
+		Patch:  string(patchBytes),
+		Target: &kustomize.Selector{Group: gvk.Group, Version: gvk.Version, Kind: gvk.Kind},
+	}, nil
 }
