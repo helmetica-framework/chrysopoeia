@@ -1,0 +1,19 @@
+---
+apiVersion: internal.chrysopoeia.helmetica.io/v1beta1
+kind: CustomHealthCheck
+metadata:
+  name: readiness-canary
+spec:
+  exprs:
+    - apiVersion: v1
+      kind: ConfigMap
+      inProgress: has(data.inProgress) && data.inProgress == 'true'
+      failed: has(data.failed) && data.failed == 'true'
+      current: has(data.current) && data.current == 'true'
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: readiness-canary-1
+data:
+  failed: 'true'

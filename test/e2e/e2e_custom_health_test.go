@@ -1,0 +1,99 @@
+//go:build e2e
+// +build e2e
+
+package e2e
+
+import (
+	"os"
+	"os/exec"
+	"path"
+	"strings"
+	"testing"
+
+	chrysopoeiav1ac "github.com/helmetica-framework/chrysopoeia/api/v1/applyconfiguration/api/v1"
+	"github.com/stretchr/testify/require"
+	apiextv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+func (suite *E2ESuite) TestCustomHealth() {
+	fluxinfo := suite.buildAndUploadProxyChart()
+	tmpNS := tmpNamespace(suite.T())
+
+	suite.T().Log("Registering ClaimDefinition...")
+	suite.requireApply(
+		chrysopoeiav1ac.
+			ClaimDefinition("healthcheck", fluxinfo.Namespace).
+			WithSpec(chrysopoeiav1ac.ClaimDefinitionSpec().
+				WithCRDNames(
+					apiextv1.CustomResourceDefinitionNames{
+						Kind:   "XChart",
+						Plural: "xcharts",
+					},
+				).
+				WithReference(
+					chrysopoeiav1ac.SourceReference().
+						WithAPIVersion(fluxinfo.RepositoryGVK.GroupVersion().String()).
+						WithKind(fluxinfo.RepositoryGVK.Kind).
+						WithName(fluxinfo.RepositoryName),
+				).
+				WithVersionDiscovery(
+					chrysopoeiav1ac.VersionDiscovery().
+						WithReference(
+							chrysopoeiav1ac.DiscoveryReference().
+								WithAPIVersion(fluxinfo.VersionDiscoveryGVK.GroupVersion().String()).
+								WithKind(fluxinfo.VersionDiscoveryGVK.Kind).
+								WithName(fluxinfo.VersionDiscoveryName)),
+				)),
+		client.FieldOwner("e2e-test"))
+
+	suite.T().Log("Waiting for CRD to become ready...")
+	requireRun(suite.T(),
+		exec.Command(
+			"kubectl",
+			"wait",
+			"crd/xcharts.healthcheck.helmetica-bundles.io",
+			"--for=create",
+			"--for=condition=Established",
+			"--timeout", "1m",
+		),
+	)
+
+	tests := []string{"Ready", "UpgradeFailed", "Progressing"}
+	for _, instance := range tests {
+		claim := new(unstructured.Unstructured)
+		claim.SetGroupVersionKind(schema.GroupVersionKind{
+			Group:   "healthcheck.helmetica-bundles.io",
+			Version: "bundle",
+			Kind:    "XChart",
+		})
+		claim.SetName(strings.ToLower(instance))
+		claim.SetNamespace(tmpNS)
+		raw := requireReadFile(suite.T(), path.Join(suite.projectDir, "test/e2e/testdata/healthcheck", instance+".yaml"))
+		suite.Require().NoError(unstructured.SetNestedField(claim.Object, raw, "spec", "values", "raw"))
+		suite.requireApply(client.ApplyConfigurationFromUnstructured(claim), client.FieldOwner("e2e-test"))
+	}
+
+	for _, instance := range tests {
+		requireRun(suite.T(),
+			exec.Command(
+				"kubectl",
+				"wait",
+				"-n", tmpNS,
+				"xchart.healthcheck.helmetica-bundles.io", strings.ToLower(instance),
+				"--for=jsonpath={.status.releaseStatus}="+instance,
+				"--timeout", "1m",
+			),
+		)
+	}
+}
+
+func requireReadFile(t *testing.T, path string) string {
+	t.Helper()
+
+	data, err := os.ReadFile(path)
+	require.NoError(t, err, "failed to read file: %s", path)
+	return string(data)
+}
