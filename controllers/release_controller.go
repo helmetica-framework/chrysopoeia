@@ -514,78 +514,12 @@ func (r *ReleaseController) ensureRelease(ctx context.Context, instance unstruct
 		return err
 	}
 
-	afs := sourcev1.OCIRepository{}
-	if err := r.Get(ctx, types.NamespacedName{Namespace: artifact.GetNamespace(), Name: artifact.GetName()}, &afs); err != nil {
+	releaseOptions, err := r.renderChartAndParseReleaseOptions(ctx, types.NamespacedName{Namespace: helmNSName, Name: artifactName}, revision)
+	if err != nil {
+		if errors.Is(err, errArtifactNotReady) {
+			return nil
+		}
 		return err
-	}
-	if afs.Status.URL == "" {
-		return nil
-	}
-	chart, err := fetchChart(ctx, afs.Status.URL, r.SourceControllerHostnameOverride)
-	if err != nil {
-		return err
-	}
-
-	vals := chart.Values
-	if len(revision.Spec.Values.Raw) > 0 {
-		revisionVals := make(map[string]any)
-		if err := json.Unmarshal(revision.Spec.Values.Raw, &revisionVals); err != nil {
-			return fmt.Errorf("failed to unmarshal values for pre-render: %w", err)
-		}
-		// revisionVals takes precedence
-		vals = chartcommonutil.CoalesceTables(revisionVals, vals)
-	}
-
-	if err := chartv2util.ProcessDependencies(chart, vals); err != nil {
-		return fmt.Errorf("failed to process dependencies: %w", err)
-	}
-
-	renderVals, err := chartcommonutil.ToRenderValues(chart, vals, chartcommon.ReleaseOptions{
-		Name:      "placeholder",
-		Namespace: helmNSName,
-	}, chartcommon.DefaultCapabilities)
-	if err != nil {
-		return fmt.Errorf("failed to prepare values for pre-render: %w", err)
-	}
-
-	prerender, err := engine.Render(chart, renderVals)
-	if err != nil {
-		return fmt.Errorf("failed pre-render: %w", err)
-	}
-	errors := make(map[string]error, 0)
-	customHealthChecks := make([]chrysopoeiainternalv1beta1.CustomHealthCheck, 0)
-	for filename, yml := range prerender {
-		loader, err := yaml.NewLoader(strings.NewReader(yml))
-		if err != nil {
-			return fmt.Errorf("failed pre-render: %w", err)
-		}
-		for i := 0; true; i++ {
-			var doc map[string]any
-			if err := loader.Load(&doc); err == io.EOF {
-				break
-			} else if err != nil {
-				errors[fmt.Sprintf("%s:%d", filename, i)] = err
-				continue
-			}
-
-			switch new(unstructured.Unstructured{Object: doc}).GetObjectKind().GroupVersionKind() {
-			case chrysopoeiainternalv1beta1.SchemeGroupVersion.WithKind("CustomHealthCheck"):
-				jsonRaw, err := json.Marshal(doc)
-				if err != nil {
-					return fmt.Errorf("failed to marshal YAML doc: %w", err)
-				}
-				var chc chrysopoeiainternalv1beta1.CustomHealthCheck
-				if err := json.Unmarshal(jsonRaw, &chc); err != nil {
-					return fmt.Errorf("failed to unmarshal YAML doc into CustomHealthCheck: %w", err)
-				}
-				customHealthChecks = append(customHealthChecks, chc)
-			}
-		}
-	}
-
-	var checks []kustomize.CustomHealthCheck
-	for _, chc := range customHealthChecks {
-		checks = append(checks, chc.Spec.Exprs...)
 	}
 
 	removeInternalPatch, err := deleteGVKKustomizationPatch(chrysopoeiainternalv1beta1.SchemeGroupVersion.WithKind("CustomHealthCheck"))
@@ -629,7 +563,7 @@ func (r *ReleaseController) ensureRelease(ctx context.Context, instance unstruct
 				},
 				CRDs: crdStrategy,
 			},
-			HealthCheckExprs: checks,
+			HealthCheckExprs: releaseOptions.healthCheckExprs,
 			PostRenderers: []helmv2.PostRenderer{{
 				Kustomize: &helmv2.Kustomize{
 					Patches: []kustomize.Patch{removeInternalPatch},
@@ -656,6 +590,105 @@ func (r *ReleaseController) ensureRelease(ctx context.Context, instance unstruct
 		return err
 	}
 	return nil
+}
+
+type releaseOptions struct {
+	healthCheckExprs []kustomize.CustomHealthCheck
+}
+
+var errArtifactNotReady = errors.New("artifact URL is not set")
+
+// renderChartAndParseReleaseOptions fetches the Helm chart from the specified OCI repository,
+// renders it with the provided values, and parses any custom health checks from the rendered templates.
+// It returns [errArtifactNotReady] if the artifact URL is not set.
+func (r *ReleaseController) renderChartAndParseReleaseOptions(
+	ctx context.Context,
+	artifactRef types.NamespacedName,
+	revision chrysopoeiav1.ClaimRevision,
+) (*releaseOptions, error) {
+	l := log.FromContext(ctx).WithName("ReleaseController.renderChartAndParseReleaseOptions").WithValues("artifact", artifactRef)
+
+	afs := sourcev1.OCIRepository{}
+	if err := r.Get(ctx, artifactRef, &afs); err != nil {
+		return nil, err
+	}
+	if afs.Status.URL == "" {
+		return nil, fmt.Errorf("OCIRepository %s/%s is not ready: %w", afs.Namespace, afs.Name, errArtifactNotReady)
+	}
+	chart, err := fetchChart(ctx, afs.Status.URL, r.SourceControllerHostnameOverride)
+	if err != nil {
+		return nil, err
+	}
+
+	vals := chart.Values
+	if len(revision.Spec.Values.Raw) > 0 {
+		revisionVals := make(map[string]any)
+		if err := json.Unmarshal(revision.Spec.Values.Raw, &revisionVals); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal values for pre-render: %w", err)
+		}
+		// revisionVals takes precedence
+		vals = chartcommonutil.CoalesceTables(revisionVals, vals)
+	}
+
+	if err := chartv2util.ProcessDependencies(chart, vals); err != nil {
+		return nil, fmt.Errorf("failed to process dependencies: %w", err)
+	}
+
+	renderVals, err := chartcommonutil.ToRenderValues(chart, vals, chartcommon.ReleaseOptions{
+		Name:      "placeholder",
+		Namespace: artifactRef.Namespace,
+	}, chartcommon.DefaultCapabilities)
+	if err != nil {
+		return nil, fmt.Errorf("failed to prepare values for pre-render: %w", err)
+	}
+
+	prerender, err := engine.Render(chart, renderVals)
+	if err != nil {
+		return nil, fmt.Errorf("failed pre-render: %w", err)
+	}
+	parseErrs := make([]error, 0)
+	customHealthChecks := make([]chrysopoeiainternalv1beta1.CustomHealthCheck, 0)
+	for filename, yml := range prerender {
+		if filename == "NOTES.txt" {
+			continue
+		}
+		loader, err := yaml.NewLoader(strings.NewReader(yml))
+		if err != nil {
+			return nil, fmt.Errorf("failed pre-render: %w", err)
+		}
+		for i := 0; true; i++ {
+			var doc map[string]any
+			if err := loader.Load(&doc); err == io.EOF {
+				break
+			} else if err != nil {
+				parseErrs = append(parseErrs, fmt.Errorf("%s:%d: %w", filename, i, err))
+				continue
+			}
+
+			switch new(unstructured.Unstructured{Object: doc}).GetObjectKind().GroupVersionKind() {
+			case chrysopoeiainternalv1beta1.SchemeGroupVersion.WithKind("CustomHealthCheck"):
+				jsonRaw, err := json.Marshal(doc)
+				if err != nil {
+					return nil, fmt.Errorf("failed to marshal YAML doc: %w", err)
+				}
+				var chc chrysopoeiainternalv1beta1.CustomHealthCheck
+				if err := json.Unmarshal(jsonRaw, &chc); err != nil {
+					return nil, fmt.Errorf("failed to unmarshal YAML doc into CustomHealthCheck: %w", err)
+				}
+				customHealthChecks = append(customHealthChecks, chc)
+			}
+		}
+	}
+	if err := errors.Join(parseErrs...); err != nil {
+		l.Error(err, "Skipped some documents due to parse errors")
+	}
+
+	var checks []kustomize.CustomHealthCheck
+	for _, chc := range customHealthChecks {
+		checks = append(checks, chc.Spec.Exprs...)
+	}
+
+	return &releaseOptions{healthCheckExprs: checks}, nil
 }
 
 // appuioNamespaceLabels returns a map of labels that are required on the APPUiO platform for its multi-tenant feautures.
