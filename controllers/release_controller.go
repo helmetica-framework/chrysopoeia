@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -61,6 +62,7 @@ type ReleaseController struct {
 //+kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch
 //+kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;update;patch
+//+kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 //+kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles;roles;rolebindings;clusterrolebindings,verbs=get;list;watch;create;update;patch
 
 //+kubebuilder:rbac:groups=chrysopoeia.helmetica.io,resources=claimrevisions,verbs=get;list;watch
@@ -120,61 +122,74 @@ func (r *ReleaseController) Reconcile(ctx context.Context, req reconcile.Request
 	}
 	revision := revisions.Items[0]
 
+	return ctrl.Result{}, r.releaseAndUpdateStatus(ctx, claim, instanceNSName, revision)
+}
+
+func (r *ReleaseController) releaseAndUpdateStatus(ctx context.Context, claim unstructured.Unstructured, instanceNSName string, revision chrysopoeiav1.ClaimRevision) (retErr error) {
+	var status string
+	var drifted bool
+
+	defer func() {
+		if retErr != nil && status == "" {
+			status = "Error"
+		} else if status == "" {
+			status = "Unknown"
+		}
+		if retErr != nil {
+			r.Recorder.Eventf(&claim, nil, corev1.EventTypeWarning, "ReleaseError", "ReleaseSync", "Failed to release: %s", retErr)
+		}
+		statusPatch := &unstructured.Unstructured{}
+		statusPatch.SetGroupVersionKind(claim.GroupVersionKind())
+		statusPatch.SetName(claim.GetName())
+		statusPatch.SetNamespace(claim.GetNamespace())
+		retErr = errors.Join(
+			retErr,
+			unstructured.SetNestedField(statusPatch.Object, status, "status", "releaseStatus"),
+			unstructured.SetNestedField(statusPatch.Object, revision.GetName(), "status", "appliedRevision"),
+			unstructured.SetNestedField(statusPatch.Object, drifted, "status", "driftDetected"),
+			unstructured.SetNestedField(statusPatch.Object, instanceNSName, "status", "instanceNamespace"),
+			r.Status().Apply(ctx, client.ApplyConfigurationFromUnstructured(statusPatch), client.FieldOwner("chrysopoeia:release-controller:status")),
+		)
+	}()
+
 	_, digest, found := strings.Cut(revision.Spec.Version, "@")
 	if !found {
-		return ctrl.Result{}, fmt.Errorf("invalid version format: %s", revision.Spec.Version)
+		return fmt.Errorf("invalid version format: %s", revision.Spec.Version)
 	}
 
 	if err := r.ensureRelease(ctx, claim, instanceNSName, digest, revision); err != nil {
-		return ctrl.Result{}, err
+		return err
 	}
 
 	var release helmv2.HelmRelease
 	if err := r.Get(ctx, client.ObjectKey{Namespace: instanceNSName, Name: claim.GetName()}, &release); err != nil {
 		if apierrors.IsNotFound(err) {
-			return ctrl.Result{}, nil
+			status = "Pending"
+			return nil
 		}
-		return ctrl.Result{}, err
+		return err
 	}
 	if release.GetAnnotations()["chrysopoeia.io/revision-name"] != revision.GetName() {
 		// Cache has not yet caught up
-		return ctrl.Result{}, nil
+		status = "Pending"
+		return nil
 	}
 
-	status := "Unknown"
 	if release.Generation > release.Status.ObservedGeneration {
 		status = "Pending"
-	} else {
-		cond := apimeta.FindStatusCondition(release.Status.Conditions, "Ready")
-		if cond != nil {
-			if cond.Status == metav1.ConditionTrue {
-				status = "Ready"
-			} else {
-				status = cond.Reason
-			}
+	}
+	if cond := apimeta.FindStatusCondition(release.Status.Conditions, "Ready"); cond != nil {
+		if cond.Status == metav1.ConditionTrue {
+			status = "Ready"
+		} else {
+			status = cond.Reason
 		}
 	}
 
-	drifted := apimeta.IsStatusConditionTrue(release.Status.Conditions, helmv2.DriftedCondition)
+	// used in defer
+	drifted = apimeta.IsStatusConditionTrue(release.Status.Conditions, helmv2.DriftedCondition)
 
-	statusPatch := &unstructured.Unstructured{}
-	statusPatch.SetGroupVersionKind(claim.GroupVersionKind())
-	statusPatch.SetName(claim.GetName())
-	statusPatch.SetNamespace(claim.GetNamespace())
-	if err := errors.Join(
-		unstructured.SetNestedField(statusPatch.Object, status, "status", "releaseStatus"),
-		unstructured.SetNestedField(statusPatch.Object, revision.GetName(), "status", "appliedRevision"),
-		unstructured.SetNestedField(statusPatch.Object, drifted, "status", "driftDetected"),
-		unstructured.SetNestedField(statusPatch.Object, instanceNSName, "status", "instanceNamespace"),
-	); err != nil {
-		return ctrl.Result{}, err
-	}
-
-	if err := r.Status().Apply(ctx, client.ApplyConfigurationFromUnstructured(statusPatch), client.FieldOwner("chrysopoeia:release-controller:status")); err != nil {
-		return ctrl.Result{}, err
-	}
-
-	return ctrl.Result{}, nil
+	return nil
 }
 
 func (r *ReleaseController) patchFinalizers(ctx context.Context, claimRef client.Object, finalizers []string) error {
@@ -639,7 +654,7 @@ func (r *ReleaseController) renderChartAndParseReleaseOptions(
 	parseErrs := make([]error, 0)
 	customHealthChecks := make([]chrysopoeiainternalv1beta1.CustomHealthCheck, 0)
 	for filename, yml := range prerender {
-		if filename == "NOTES.txt" {
+		if filepath.Base(filename) == "NOTES.txt" {
 			continue
 		}
 		loader, err := yaml.NewLoader(strings.NewReader(yml))
@@ -670,7 +685,7 @@ func (r *ReleaseController) renderChartAndParseReleaseOptions(
 		}
 	}
 	if err := errors.Join(parseErrs...); err != nil {
-		l.Error(err, "Skipped some documents due to parse errors")
+		l.Info("Skipped some documents due to parse errors", "error", err)
 	}
 
 	var checks []kustomize.CustomHealthCheck

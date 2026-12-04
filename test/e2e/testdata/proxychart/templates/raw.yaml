@@ -1,2 +1,5 @@
+{{- if .Values.fail -}}
+{{- fail .Values.fail -}}
+{{- end -}}
 ---
 {{ .Values.raw }}

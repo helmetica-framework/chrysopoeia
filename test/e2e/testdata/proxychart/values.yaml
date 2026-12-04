@@ -1,2 +1,5 @@
 # the chart renders whatever into this value.
 raw: ""
+
+# wanna fail somewhere: set this to a value that will trigger a failure in the chart
+fail: ""
