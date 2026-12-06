@@ -158,6 +158,9 @@ func (r *ReleaseController) releaseAndUpdateStatus(ctx context.Context, claim un
 	}
 
 	if err := r.ensureRelease(ctx, claim, instanceNSName, digest, revision); err != nil {
+		if errors.Is(err, errArtifactNotReady) {
+			status = "OCIRepositoryError"
+		}
 		return err
 	}
 
@@ -521,7 +524,7 @@ func (r *ReleaseController) ensureRelease(ctx context.Context, instance unstruct
 
 	releaseOptions, err := r.renderChartAndParseReleaseOptions(ctx, types.NamespacedName{Namespace: helmNSName, Name: artifactName}, revision)
 	if err != nil {
-		if errors.Is(err, errArtifactNotReady) {
+		if errors.Is(err, errNonFinalArtifactNotReady) {
 			return nil
 		}
 		return err
@@ -601,11 +604,13 @@ type releaseOptions struct {
 	healthCheckExprs []kustomize.CustomHealthCheck
 }
 
-var errArtifactNotReady = errors.New("artifact not ready")
+var errNonFinalArtifactNotReady = errors.New("artifact progressing")
+var errArtifactNotReady = errors.New("artifact failing")
 
 // renderChartAndParseReleaseOptions fetches the Helm chart from the specified OCI repository,
 // renders it with the provided values, and parses any custom health checks from the rendered templates.
-// It returns [errArtifactNotReady] if the artifact URL is not set.
+// It returns [errNonFinalArtifactNotReady] if the artifact is still progressing and not yet ready.
+// If the artifact has failed, it returns [errArtifactNotReady].
 func (r *ReleaseController) renderChartAndParseReleaseOptions(
 	ctx context.Context,
 	artifactRef types.NamespacedName,
@@ -616,12 +621,16 @@ func (r *ReleaseController) renderChartAndParseReleaseOptions(
 	afs := sourcev1.OCIRepository{}
 	if err := r.Get(ctx, artifactRef, &afs); err != nil {
 		if apierrors.IsNotFound(err) {
-			return nil, fmt.Errorf("OCIRepository %s/%s not found: %w", artifactRef.Namespace, artifactRef.Name, errArtifactNotReady)
+			return nil, fmt.Errorf("OCIRepository %s/%s not found: %w", artifactRef.Namespace, artifactRef.Name, errNonFinalArtifactNotReady)
 		}
 		return nil, err
 	}
+	// From what I was able to observe, the "Ready" condition being False indicates a likely final state for the artifact.
+	if condition := apimeta.FindStatusCondition(afs.Status.Conditions, "Ready"); condition != nil && condition.Status == metav1.ConditionFalse {
+		return nil, fmt.Errorf("OCIRepository %s/%s is not ready: (%s) %s: %w", afs.Namespace, afs.Name, condition.Reason, condition.Message, errArtifactNotReady)
+	}
 	if afs.Status.URL == "" {
-		return nil, fmt.Errorf("OCIRepository %s/%s URL missing: %w", afs.Namespace, afs.Name, errArtifactNotReady)
+		return nil, fmt.Errorf("OCIRepository %s/%s URL missing: %w", afs.Namespace, afs.Name, errNonFinalArtifactNotReady)
 	}
 	chart, err := fetchChart(ctx, afs.Status.URL, r.SourceControllerHostnameOverride)
 	if err != nil {
