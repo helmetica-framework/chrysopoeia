@@ -65,7 +65,7 @@ func (suite *E2ESuite) TestCustomHealth() {
 		),
 	)
 
-	tests := []string{"Ready", "UpgradeFailed", "Progressing", "Error", "InstallFailed"}
+	tests := []string{"Ready", "Progressing", "Error", "InstallFailed-healthcheck-fail", "InstallFailed-yaml-syntax-error"}
 	for _, instance := range tests {
 		claim := new(unstructured.Unstructured)
 		claim.SetGroupVersionKind(schema.GroupVersionKind{
@@ -81,13 +81,14 @@ func (suite *E2ESuite) TestCustomHealth() {
 	}
 
 	for _, instance := range tests {
+		expected, _, _ := strings.Cut(instance, "-")
 		requireRun(suite.T(),
 			exec.Command(
 				"kubectl",
 				"wait",
 				"-n", tmpNS,
 				"xchart.healthcheck.helmetica-bundles.io", strings.ToLower(instance),
-				"--for=jsonpath={.status.releaseStatus}="+instance,
+				"--for=jsonpath={.status.releaseStatus}="+expected,
 				"--timeout", "1m",
 			),
 		)

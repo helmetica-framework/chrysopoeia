@@ -529,11 +529,6 @@ func (r *ReleaseController) ensureRelease(ctx context.Context, instance unstruct
 		return err
 	}
 
-	removeInternalPatch, err := deleteGVKKustomizationPatch(chrysopoeiav1.SchemeGroupVersion.WithKind("CustomHealthCheck"))
-	if err != nil {
-		return fmt.Errorf("failed to create patch for removing internal CustomHealthCheck: %w", err)
-	}
-
 	crdStrategy := helmv2.Skip
 	if isProvider {
 		crdStrategy = helmv2.CreateReplace
@@ -571,11 +566,6 @@ func (r *ReleaseController) ensureRelease(ctx context.Context, instance unstruct
 				CRDs: crdStrategy,
 			},
 			HealthCheckExprs: releaseOptions.healthCheckExprs,
-			PostRenderers: []helmv2.PostRenderer{{
-				Kustomize: &helmv2.Kustomize{
-					Patches: []kustomize.Patch{removeInternalPatch},
-				},
-			}},
 		},
 	}
 	release.SetGroupVersionKind(helmv2.GroupVersion.WithKind("HelmRelease"))
@@ -891,23 +881,4 @@ func (r *ReleaseController) resolveGroupCRDs(ctx context.Context, refs []chrysop
 		}
 	}
 	return crds, nil
-}
-
-func deleteGVKKustomizationPatch(gvk schema.GroupVersionKind) (kustomize.Patch, error) {
-	patch := map[string]any{
-		"$patch":     "delete",
-		"apiVersion": gvk.GroupVersion().String(),
-		"kind":       gvk.Kind,
-		"metadata":   map[string]any{"name": "ignored"}, // placeholder only; selection comes from target
-	}
-
-	patchBytes, err := json.Marshal(patch)
-	if err != nil {
-		return kustomize.Patch{}, fmt.Errorf("failed to marshal delete patch for GVK %s: %w", gvk.String(), err)
-	}
-
-	return kustomize.Patch{
-		Patch:  string(patchBytes),
-		Target: &kustomize.Selector{Group: gvk.Group, Version: gvk.Version, Kind: gvk.Kind},
-	}, nil
 }
