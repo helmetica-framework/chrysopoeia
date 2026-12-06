@@ -4,18 +4,22 @@
 package e2e
 
 import (
+	"encoding/json/v2"
 	"os"
 	"os/exec"
 	"path"
+	"slices"
 	"strings"
 	"testing"
 
-	chrysopoeiav1ac "github.com/helmetica-framework/chrysopoeia/api/v1/applyconfiguration/api/v1"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	apiextv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	chrysopoeiav1ac "github.com/helmetica-framework/chrysopoeia/api/v1/applyconfiguration/api/v1"
 )
 
 func (suite *E2ESuite) TestCustomHealth() {
@@ -88,6 +92,21 @@ func (suite *E2ESuite) TestCustomHealth() {
 			),
 		)
 	}
+
+	eventsJson := requireRun(suite.T(),
+		exec.Command(
+			"kubectl",
+			"events",
+			"-n", tmpNS,
+			"xchart.healthcheck.helmetica-bundles.io", "error",
+			"-ojson",
+		),
+	)
+	var events corev1.EventList
+	suite.Require().NoError(json.Unmarshal([]byte(eventsJson), &events))
+	suite.Assert().True(slices.ContainsFunc(events.Items, func(e corev1.Event) bool {
+		return strings.Contains(e.Message, "Not today Satan")
+	}), "expected event with message containing the render error")
 }
 
 func requireReadFile(t *testing.T, path string) string {
