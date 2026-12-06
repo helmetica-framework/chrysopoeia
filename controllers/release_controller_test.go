@@ -209,7 +209,7 @@ func TestExtractDependencies_SkipsUnusableEntries(t *testing.T) {
 
 func TestRenderChartAndParseReleaseOptions_SkipsMalformedDocuments(t *testing.T) {
 	healthCheck := func(kind string) string {
-		return fmt.Sprintf(`apiVersion: internal.chrysopoeia.helmetica.io/v1beta1
+		return fmt.Sprintf(`apiVersion: chrysopoeia.helmetica.io/v1
 kind: CustomHealthCheck
 spec:
   exprs:

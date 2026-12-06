@@ -42,7 +42,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
-	chrysopoeiainternalv1beta1 "github.com/helmetica-framework/chrysopoeia/api/internalv1beta1"
 	chrysopoeiav1 "github.com/helmetica-framework/chrysopoeia/api/v1"
 	chrysopoeiav1ac "github.com/helmetica-framework/chrysopoeia/api/v1/applyconfiguration/api/v1"
 	"github.com/helmetica-framework/chrysopoeia/pkg/claimdef"
@@ -530,7 +529,7 @@ func (r *ReleaseController) ensureRelease(ctx context.Context, instance unstruct
 		return err
 	}
 
-	removeInternalPatch, err := deleteGVKKustomizationPatch(chrysopoeiainternalv1beta1.SchemeGroupVersion.WithKind("CustomHealthCheck"))
+	removeInternalPatch, err := deleteGVKKustomizationPatch(chrysopoeiav1.SchemeGroupVersion.WithKind("CustomHealthCheck"))
 	if err != nil {
 		return fmt.Errorf("failed to create patch for removing internal CustomHealthCheck: %w", err)
 	}
@@ -664,7 +663,7 @@ func (r *ReleaseController) renderChartAndParseReleaseOptions(
 		return nil, fmt.Errorf("failed pre-render: %w", err)
 	}
 	parseErrs := make([]error, 0)
-	customHealthChecks := make([]chrysopoeiainternalv1beta1.CustomHealthCheck, 0)
+	customHealthChecks := make([]chrysopoeiav1.CustomHealthCheck, 0)
 	for filename, yml := range prerender {
 		if filepath.Base(filename) == "NOTES.txt" {
 			continue
@@ -687,12 +686,12 @@ func (r *ReleaseController) renderChartAndParseReleaseOptions(
 			}
 
 			switch new(unstructured.Unstructured{Object: doc}).GetObjectKind().GroupVersionKind() {
-			case chrysopoeiainternalv1beta1.SchemeGroupVersion.WithKind("CustomHealthCheck"):
+			case chrysopoeiav1.SchemeGroupVersion.WithKind("CustomHealthCheck"):
 				jsonRaw, err := json.Marshal(doc)
 				if err != nil {
 					return nil, fmt.Errorf("failed to marshal YAML doc: %w", err)
 				}
-				var chc chrysopoeiainternalv1beta1.CustomHealthCheck
+				var chc chrysopoeiav1.CustomHealthCheck
 				if err := json.Unmarshal(jsonRaw, &chc); err != nil {
 					return nil, fmt.Errorf("failed to unmarshal YAML doc into CustomHealthCheck: %w", err)
 				}

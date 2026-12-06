@@ -1,5 +1,5 @@
 ---
-apiVersion: internal.chrysopoeia.helmetica.io/v1beta1
+apiVersion: chrysopoeia.helmetica.io/v1
 kind: CustomHealthCheck
 metadata:
   name: readiness-canary
