@@ -667,7 +667,11 @@ func (r *ReleaseController) renderChartAndParseReleaseOptions(
 				break
 			} else if err != nil {
 				parseErrs = append(parseErrs, fmt.Errorf("%s:%d: %w", filename, i, err))
-				continue
+				if _, ok := errors.AsType[*yaml.LoadErrors](err); ok {
+					continue
+				}
+				// Syntax errors can leave the loader at the same position indefinitely.
+				break
 			}
 
 			switch new(unstructured.Unstructured{Object: doc}).GetObjectKind().GroupVersionKind() {

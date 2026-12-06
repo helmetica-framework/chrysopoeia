@@ -61,7 +61,7 @@ func (suite *E2ESuite) TestCustomHealth() {
 		),
 	)
 
-	tests := []string{"Ready", "UpgradeFailed", "Progressing"}
+	tests := []string{"Ready", "UpgradeFailed", "Progressing", "Error", "InstallFailed"}
 	for _, instance := range tests {
 		claim := new(unstructured.Unstructured)
 		claim.SetGroupVersionKind(schema.GroupVersionKind{

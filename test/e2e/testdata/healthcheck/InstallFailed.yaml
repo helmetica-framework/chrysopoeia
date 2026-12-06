@@ -1,0 +1,4 @@
+# Broken YAML syntax
+---
+a: b
+  x: y

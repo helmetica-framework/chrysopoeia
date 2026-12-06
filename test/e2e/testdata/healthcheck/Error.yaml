@@ -1,0 +1,2 @@
+# Throws a render error when templating the chart
+{{- fail "Not today Satan" -}}
