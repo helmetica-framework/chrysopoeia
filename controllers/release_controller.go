@@ -601,7 +601,7 @@ type releaseOptions struct {
 	healthCheckExprs []kustomize.CustomHealthCheck
 }
 
-var errArtifactNotReady = errors.New("artifact URL is not set")
+var errArtifactNotReady = errors.New("artifact not ready")
 
 // renderChartAndParseReleaseOptions fetches the Helm chart from the specified OCI repository,
 // renders it with the provided values, and parses any custom health checks from the rendered templates.
@@ -615,10 +615,13 @@ func (r *ReleaseController) renderChartAndParseReleaseOptions(
 
 	afs := sourcev1.OCIRepository{}
 	if err := r.Get(ctx, artifactRef, &afs); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("OCIRepository %s/%s not found: %w", artifactRef.Namespace, artifactRef.Name, errArtifactNotReady)
+		}
 		return nil, err
 	}
 	if afs.Status.URL == "" {
-		return nil, fmt.Errorf("OCIRepository %s/%s is not ready: %w", afs.Namespace, afs.Name, errArtifactNotReady)
+		return nil, fmt.Errorf("OCIRepository %s/%s URL missing: %w", afs.Namespace, afs.Name, errArtifactNotReady)
 	}
 	chart, err := fetchChart(ctx, afs.Status.URL, r.SourceControllerHostnameOverride)
 	if err != nil {
