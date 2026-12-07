@@ -140,25 +140,24 @@ func (r *ReleaseController) releaseAndUpdateStatus(ctx context.Context, claim un
 		if retErr != nil {
 			r.Recorder.Eventf(&claim, nil, corev1.EventTypeWarning, "ReleaseError", "ReleaseSync", "Failed to release: %s", retErr)
 		}
-		statusPatch := &unstructured.Unstructured{}
-		statusPatch.SetGroupVersionKind(claim.GroupVersionKind())
-		statusPatch.SetName(claim.GetName())
-		statusPatch.SetNamespace(claim.GetNamespace())
-		retErr = errors.Join(
-			retErr,
-			unstructured.SetNestedField(statusPatch.Object, status, "status", "releaseStatus"),
-			unstructured.SetNestedField(statusPatch.Object, instanceNSName, "status", "instanceNamespace"),
-			func() error {
-				if !revisionSeen {
-					return nil
-				}
-				return errors.Join(
-					unstructured.SetNestedField(statusPatch.Object, revision.GetName(), "status", "appliedRevision"),
-					unstructured.SetNestedField(statusPatch.Object, drifted, "status", "driftDetected"),
-				)
-			}(),
-			r.Status().Apply(ctx, client.ApplyConfigurationFromUnstructured(statusPatch), client.FieldOwner("chrysopoeia:release-controller:status")),
+		releaseStatusPatch := emptyUnstructured(&claim)
+		releaseStatusPatchErr := errors.Join(
+			unstructured.SetNestedField(releaseStatusPatch.Object, status, "status", "releaseStatus"),
+			unstructured.SetNestedField(releaseStatusPatch.Object, instanceNSName, "status", "instanceNamespace"),
+			r.Status().Apply(ctx, client.ApplyConfigurationFromUnstructured(releaseStatusPatch), client.FieldOwner("chrysopoeia:release-controller:status:release"), client.ForceOwnership),
 		)
+
+		var revisionStatusPatchErr error
+		if revisionSeen {
+			revisionStatusPatch := emptyUnstructured(&claim)
+			revisionStatusPatchErr = errors.Join(
+				unstructured.SetNestedField(revisionStatusPatch.Object, revision.GetName(), "status", "appliedRevision"),
+				unstructured.SetNestedField(revisionStatusPatch.Object, drifted, "status", "driftDetected"),
+				r.Status().Apply(ctx, client.ApplyConfigurationFromUnstructured(revisionStatusPatch), client.FieldOwner("chrysopoeia:release-controller:status:revision"), client.ForceOwnership),
+			)
+		}
+
+		retErr = errors.Join(retErr, revisionStatusPatchErr, releaseStatusPatchErr)
 	}()
 
 	_, digest, found := strings.Cut(revision.Spec.Version, "@")
@@ -197,6 +196,14 @@ func (r *ReleaseController) releaseAndUpdateStatus(ctx context.Context, claim un
 	}
 
 	return nil
+}
+
+func emptyUnstructured(o client.Object) *unstructured.Unstructured {
+	u := &unstructured.Unstructured{}
+	u.SetGroupVersionKind(o.GetObjectKind().GroupVersionKind())
+	u.SetName(o.GetName())
+	u.SetNamespace(o.GetNamespace())
+	return u
 }
 
 func (r *ReleaseController) patchFinalizers(ctx context.Context, claimRef client.Object, finalizers []string) error {
