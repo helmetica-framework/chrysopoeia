@@ -527,7 +527,12 @@ func (r *ReleaseController) ensureRelease(ctx context.Context, instance unstruct
 	}
 
 	releaseName := instance.GetName()
-	releaseOptions, err := r.renderChartAndParseReleaseOptions(ctx, releaseName, types.NamespacedName{Namespace: helmNSName, Name: artifactName}, revision)
+	helmReleaseName := releaseName
+	if len(helmReleaseName) > 53 {
+		sum := sha256.Sum256([]byte(helmReleaseName))
+		helmReleaseName = fmt.Sprintf("%s-%x", helmReleaseName[:40], sum[:6])
+	}
+	releaseOptions, err := r.renderChartAndParseReleaseOptions(ctx, helmReleaseName, types.NamespacedName{Namespace: helmNSName, Name: artifactName}, revision)
 	if err != nil {
 		if errors.Is(err, errNonFinalArtifactNotReady) {
 			return nil
@@ -544,8 +549,8 @@ func (r *ReleaseController) ensureRelease(ctx context.Context, instance unstruct
 		Name:      releaseName,
 		Namespace: helmNSName,
 		Spec: helmv2.HelmReleaseSpec{
-			// Same as the HelmRelease name by default, here to make it more explicit.
-			ReleaseName: releaseName,
+			// Use the same effective Helm release name as the pre-render.
+			ReleaseName: helmReleaseName,
 			ChartRef: &helmv2.CrossNamespaceSourceReference{
 				APIVersion: artifact.APIVersion,
 				Kind:       artifact.Kind,
