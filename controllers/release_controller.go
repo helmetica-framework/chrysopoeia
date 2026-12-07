@@ -127,6 +127,8 @@ func (r *ReleaseController) Reconcile(ctx context.Context, req reconcile.Request
 
 func (r *ReleaseController) releaseAndUpdateStatus(ctx context.Context, claim unstructured.Unstructured, instanceNSName string, revision chrysopoeiav1.ClaimRevision) (retErr error) {
 	var status string
+	// the appliedRevision will only be set once the revision is observed in the release
+	var revisionSeen bool
 	var drifted bool
 
 	defer func() {
@@ -145,9 +147,16 @@ func (r *ReleaseController) releaseAndUpdateStatus(ctx context.Context, claim un
 		retErr = errors.Join(
 			retErr,
 			unstructured.SetNestedField(statusPatch.Object, status, "status", "releaseStatus"),
-			unstructured.SetNestedField(statusPatch.Object, revision.GetName(), "status", "appliedRevision"),
-			unstructured.SetNestedField(statusPatch.Object, drifted, "status", "driftDetected"),
 			unstructured.SetNestedField(statusPatch.Object, instanceNSName, "status", "instanceNamespace"),
+			func() error {
+				if !revisionSeen {
+					return nil
+				}
+				return errors.Join(
+					unstructured.SetNestedField(statusPatch.Object, revision.GetName(), "status", "appliedRevision"),
+					unstructured.SetNestedField(statusPatch.Object, drifted, "status", "driftDetected"),
+				)
+			}(),
 			r.Status().Apply(ctx, client.ApplyConfigurationFromUnstructured(statusPatch), client.FieldOwner("chrysopoeia:release-controller:status")),
 		)
 	}()
@@ -172,16 +181,13 @@ func (r *ReleaseController) releaseAndUpdateStatus(ctx context.Context, claim un
 		}
 		return err
 	}
-	if release.GetAnnotations()["chrysopoeia.io/revision-name"] != revision.GetName() {
-		// Cache has not yet caught up
+	if release.GetAnnotations()["chrysopoeia.io/revision-name"] != revision.GetName() || release.Generation > release.Status.ObservedGeneration {
 		status = "Pending"
 		return nil
 	}
+	revisionSeen = true
+	drifted = apimeta.IsStatusConditionTrue(release.Status.Conditions, helmv2.DriftedCondition)
 
-	if release.Generation > release.Status.ObservedGeneration {
-		status = "Pending"
-		return nil
-	}
 	if cond := apimeta.FindStatusCondition(release.Status.Conditions, "Ready"); cond != nil {
 		if cond.Status == metav1.ConditionTrue {
 			status = "Ready"
@@ -189,9 +195,6 @@ func (r *ReleaseController) releaseAndUpdateStatus(ctx context.Context, claim un
 			status = cond.Reason
 		}
 	}
-
-	// used in defer
-	drifted = apimeta.IsStatusConditionTrue(release.Status.Conditions, helmv2.DriftedCondition)
 
 	return nil
 }
