@@ -263,7 +263,7 @@ spec:
 			logger := funcr.New(func(_, message string) { logs.WriteString(message) }, funcr.Options{})
 			ctx := log.IntoContext(t.Context(), logger)
 
-			options, err := r.renderChartAndParseReleaseOptions(ctx, types.NamespacedName{Namespace: "test", Name: "chart"}, chrysopoeiav1.ClaimRevision{})
+			options, err := r.renderChartAndParseReleaseOptions(ctx, "test", types.NamespacedName{Namespace: "test", Name: "chart"}, chrysopoeiav1.ClaimRevision{})
 			require.NoError(t, err)
 			var kinds []string
 			for _, check := range options.healthCheckExprs {

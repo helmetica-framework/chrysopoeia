@@ -522,7 +522,8 @@ func (r *ReleaseController) ensureRelease(ctx context.Context, instance unstruct
 		return err
 	}
 
-	releaseOptions, err := r.renderChartAndParseReleaseOptions(ctx, types.NamespacedName{Namespace: helmNSName, Name: artifactName}, revision)
+	releaseName := instance.GetName()
+	releaseOptions, err := r.renderChartAndParseReleaseOptions(ctx, releaseName, types.NamespacedName{Namespace: helmNSName, Name: artifactName}, revision)
 	if err != nil {
 		if errors.Is(err, errNonFinalArtifactNotReady) {
 			return nil
@@ -536,7 +537,11 @@ func (r *ReleaseController) ensureRelease(ctx context.Context, instance unstruct
 	}
 	// https://fluxcd.io/flux/components/helm/helmreleases/#recommended-settings
 	release := &helmv2.HelmRelease{
+		Name:      releaseName,
+		Namespace: helmNSName,
 		Spec: helmv2.HelmReleaseSpec{
+			// Same as the HelmRelease name by default, here to make it more explicit.
+			ReleaseName: releaseName,
 			ChartRef: &helmv2.CrossNamespaceSourceReference{
 				APIVersion: artifact.APIVersion,
 				Kind:       artifact.Kind,
@@ -570,8 +575,6 @@ func (r *ReleaseController) ensureRelease(ctx context.Context, instance unstruct
 		},
 	}
 	release.SetGroupVersionKind(helmv2.GroupVersion.WithKind("HelmRelease"))
-	release.SetNamespace(helmNSName)
-	release.SetName(instance.GetName())
 	release.SetAnnotations(commonAnnotations)
 	helmLabels := map[string]string{"chrysopoeia.io/managed": ""}
 	maps.Copy(helmLabels, commonLabels)
@@ -603,6 +606,7 @@ var errArtifactNotReady = errors.New("artifact failing")
 // If the artifact has failed, it returns [errArtifactNotReady].
 func (r *ReleaseController) renderChartAndParseReleaseOptions(
 	ctx context.Context,
+	releaseName string,
 	artifactRef types.NamespacedName,
 	revision chrysopoeiav1.ClaimRevision,
 ) (*releaseOptions, error) {
@@ -644,7 +648,7 @@ func (r *ReleaseController) renderChartAndParseReleaseOptions(
 	caps := chartcommon.DefaultCapabilities.Copy()
 	caps.APIVersions = append(caps.APIVersions, chrysopoeiav1.GroupVersion.String())
 	renderVals, err := chartcommonutil.ToRenderValues(chart, vals, chartcommon.ReleaseOptions{
-		Name:      "placeholder",
+		Name:      releaseName,
 		Namespace: artifactRef.Namespace,
 	}, caps)
 	if err != nil {
