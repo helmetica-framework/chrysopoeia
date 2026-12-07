@@ -1,0 +1,37 @@
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  labels:
+    rbac.authorization.k8s.io/aggregate-to-view: "true"
+    rbac.authorization.k8s.io/aggregate-to-edit: "true"
+    rbac.authorization.k8s.io/aggregate-to-admin: "true"
+  name: chrysopoeia-customhealthcheck-view-role
+rules:
+- apiGroups:
+  - chrysopoeia.helmetica.io
+  resources:
+  - customhealthchecks
+  verbs:
+  - get
+  - list
+  - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  labels:
+    rbac.authorization.k8s.io/aggregate-to-edit: "true"
+    rbac.authorization.k8s.io/aggregate-to-admin: "true"
+  name: chrysopoeia-customhealthcheck-edit-role
+rules:
+- apiGroups:
+  - chrysopoeia.helmetica.io
+  resources:
+  - customhealthchecks
+  verbs:
+  - create
+  - update
+  - patch
+  - delete
+  - deletecollection

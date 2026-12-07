@@ -323,7 +323,7 @@ func runController(cmd *cobra.Command, _ []string) error {
 		ManagedReconcilers: []func() controllers.DynamicReconciler{
 			controllers.NewRevisionManager(sourceControllerHostnameOverride, controllerNamespace),
 			controllers.NewAutomaticApprovalManager,
-			controllers.NewReleaseController,
+			controllers.NewReleaseController(sourceControllerHostnameOverride),
 		},
 	}
 	if err := imm.SetupWithManager("instance-manager-manager", mgr); err != nil {

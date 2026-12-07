@@ -1,2 +1,1 @@
----
-{{ .Values.raw }}
+{{ tpl .Values.raw . }}

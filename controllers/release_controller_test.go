@@ -2,14 +2,25 @@ package controllers
 
 import (
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
+	sourcev1 "github.com/fluxcd/source-controller/api/v1"
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	chartcommon "helm.sh/helm/v4/pkg/chart/common"
+	chartv2 "helm.sh/helm/v4/pkg/chart/v2"
+	chartutil "helm.sh/helm/v4/pkg/chart/v2/util"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/validation"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	chrysopoeiav1 "github.com/helmetica-framework/chrysopoeia/api/v1"
 )
@@ -194,4 +205,72 @@ func TestExtractDependencies_SkipsUnusableEntries(t *testing.T) {
 	}}
 
 	assert.Equal(t, []chrysopoeiav1.DependencyGroupReference{{Name: "mariadb"}}, extractRequires(instance))
+}
+
+func TestRenderChartAndParseReleaseOptions_SkipsMalformedDocuments(t *testing.T) {
+	healthCheck := func(kind string) string {
+		return fmt.Sprintf(`apiVersion: chrysopoeia.helmetica.io/v1
+kind: CustomHealthCheck
+spec:
+  exprs:
+    - apiVersion: v1
+      kind: %s
+      current: "true"
+`, kind)
+	}
+
+	for _, tc := range []struct {
+		name        string
+		badDocument string
+		wantKinds   []string
+	}{
+		{
+			name:        "syntax error stops this template",
+			badDocument: "a: b\n x: y\n",
+			wantKinds:   []string{"Before", "OtherFile"},
+		},
+		{
+			name:        "type error skips only that document",
+			badDocument: "- not a mapping\n",
+			wantKinds:   []string{"Before", "After", "OtherFile"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chart := &chartv2.Chart{
+				Metadata: &chartv2.Metadata{Name: "test", Version: "1.0.0", APIVersion: chartv2.APIVersionV2},
+				Templates: []*chartcommon.File{
+					{Name: "templates/mixed.yaml", Data: []byte(healthCheck("Before") + "---\n" + tc.badDocument + "---\n" + healthCheck("After"))},
+					{Name: "templates/other.yaml", Data: []byte(healthCheck("OtherFile"))},
+					{Name: "templates/NOTES.txt", Data: []byte("not: [valid yaml")},
+				},
+			}
+			archive, err := chartutil.Save(chart, t.TempDir())
+			require.NoError(t, err)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				http.ServeFile(w, r, archive)
+			}))
+			t.Cleanup(server.Close)
+
+			scheme := runtime.NewScheme()
+			require.NoError(t, sourcev1.AddToScheme(scheme))
+			artifact := &sourcev1.OCIRepository{
+				Name:      "chart",
+				Namespace: "test",
+				Status:    sourcev1.OCIRepositoryStatus{URL: server.URL},
+			}
+			r := &ReleaseController{Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(artifact).Build()}
+			var logs strings.Builder
+			logger := funcr.New(func(_, message string) { logs.WriteString(message) }, funcr.Options{})
+			ctx := log.IntoContext(t.Context(), logger)
+
+			options, err := r.renderChartAndParseReleaseOptions(ctx, "test", types.NamespacedName{Namespace: "test", Name: "chart"}, chrysopoeiav1.ClaimRevision{})
+			require.NoError(t, err)
+			var kinds []string
+			for _, check := range options.healthCheckExprs {
+				kinds = append(kinds, check.Kind)
+			}
+			assert.ElementsMatch(t, tc.wantKinds, kinds)
+			assert.Contains(t, logs.String(), "templates/mixed.yaml:1:")
+		})
+	}
 }

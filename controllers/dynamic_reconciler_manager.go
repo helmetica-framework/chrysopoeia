@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"sync"
@@ -309,4 +310,18 @@ func (rc *instanceController) StartErr() error {
 		// controller is still running
 		return nil
 	}
+}
+
+// eventRecorderName generates a unique name for dynamic controllers event recorder based on the controller name and GVK.
+// It ensures that the generated name does not exceed the maximum length allowed for the reportingController field in Kubernetes events.
+func eventRecorderName(controllerName string, gvk schema.GroupVersionKind) string {
+	gvkh := sha256.New()
+	_, _ = fmt.Fprintf(gvkh, "%s %s %s", gvk.Group, gvk.Version, gvk.Kind)
+
+	prefix := fmt.Sprintf("%s-%s", controllerName, gvk.Kind)
+	if len(prefix) > 63-9 {
+		prefix = prefix[:63-9]
+	}
+
+	return fmt.Sprintf("%s-%x", prefix, gvkh.Sum(nil)[:4])
 }

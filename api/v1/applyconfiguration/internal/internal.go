@@ -43,6 +43,16 @@ var schemaYAML = typed.YAMLObject(`types:
     elementType:
       namedType: __untyped_deduced_
     elementRelationship: separable
+- name: com.github.helmetica-framework.chrysopoeia.api.v1.CustomHealthCheck
+  scalar: untyped
+  list:
+    elementType:
+      namedType: __untyped_atomic_
+    elementRelationship: atomic
+  map:
+    elementType:
+      namedType: __untyped_deduced_
+    elementRelationship: separable
 - name: com.github.helmetica-framework.chrysopoeia.api.v1.DependencyGroup
   map:
     fields:

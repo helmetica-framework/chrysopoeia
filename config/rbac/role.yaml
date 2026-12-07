@@ -104,6 +104,13 @@ rules:
   - update
   - watch
 - apiGroups:
+  - events.k8s.io
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
+- apiGroups:
   - helm.toolkit.fluxcd.io
   resources:
   - helmreleases
