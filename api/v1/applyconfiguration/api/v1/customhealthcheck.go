@@ -14,7 +14,11 @@ import (
 // CustomHealthCheckApplyConfiguration represents a declarative configuration of the CustomHealthCheck type for use
 // with apply.
 //
-// CustomHealthCheck is the Schema for the bundlesources API.
+// CustomHealthCheck is the Schema for the customhealthchecks API.
+// Those manifests are not read from the Kubernetes API by the controller directly.
+// They are fetched in a pre-render stage by the controller and only here for discovery purposes.
+// Changes to CustomHealthChecks must be made in the Helm chart.
+// Direct changes in the Kubernetes API are ignored.
 type CustomHealthCheckApplyConfiguration struct {
 	metav1.TypeMetaApplyConfiguration    `json:""`
 	*metav1.ObjectMetaApplyConfiguration `json:"metadata,omitempty"`
