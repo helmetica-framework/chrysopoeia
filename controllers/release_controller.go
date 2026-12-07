@@ -180,6 +180,7 @@ func (r *ReleaseController) releaseAndUpdateStatus(ctx context.Context, claim un
 
 	if release.Generation > release.Status.ObservedGeneration {
 		status = "Pending"
+		return nil
 	}
 	if cond := apimeta.FindStatusCondition(release.Status.Conditions, "Ready"); cond != nil {
 		if cond.Status == metav1.ConditionTrue {
