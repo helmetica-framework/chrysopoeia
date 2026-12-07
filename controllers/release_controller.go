@@ -10,6 +10,7 @@ import (
 	"io"
 	"maps"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -654,7 +655,10 @@ func (r *ReleaseController) renderChartAndParseReleaseOptions(
 	}
 	parseErrs := make([]error, 0)
 	customHealthChecks := make([]chrysopoeiav1.CustomHealthCheck, 0)
-	for filename, yml := range prerender {
+	filesnames := slices.Collect(maps.Keys(prerender))
+	slices.Sort(filesnames)
+	for _, filename := range filesnames {
+		yml := prerender[filename]
 		if filepath.Base(filename) == "NOTES.txt" {
 			continue
 		}
