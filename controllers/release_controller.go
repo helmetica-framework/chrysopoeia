@@ -641,10 +641,12 @@ func (r *ReleaseController) renderChartAndParseReleaseOptions(
 		return nil, fmt.Errorf("failed to process dependencies: %w", err)
 	}
 
+	caps := chartcommon.DefaultCapabilities.Copy()
+	caps.APIVersions = append(caps.APIVersions, chrysopoeiav1.GroupVersion.String())
 	renderVals, err := chartcommonutil.ToRenderValues(chart, vals, chartcommon.ReleaseOptions{
 		Name:      "placeholder",
 		Namespace: artifactRef.Namespace,
-	}, chartcommon.DefaultCapabilities)
+	}, caps)
 	if err != nil {
 		return nil, fmt.Errorf("failed to prepare values for pre-render: %w", err)
 	}
