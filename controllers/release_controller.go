@@ -647,14 +647,11 @@ func (r *ReleaseController) renderChartAndParseReleaseOptions(
 		return nil, err
 	}
 
-	vals := chart.Values
+	vals := make(map[string]any)
 	if len(revision.Spec.Values.Raw) > 0 {
-		revisionVals := make(map[string]any)
-		if err := json.Unmarshal(revision.Spec.Values.Raw, &revisionVals); err != nil {
+		if err := json.Unmarshal(revision.Spec.Values.Raw, &vals); err != nil {
 			return nil, fmt.Errorf("failed to unmarshal values for pre-render: %w", err)
 		}
-		// revisionVals takes precedence
-		vals = chartcommonutil.CoalesceTables(revisionVals, vals)
 	}
 
 	if err := chartv2util.ProcessDependencies(chart, vals); err != nil {
