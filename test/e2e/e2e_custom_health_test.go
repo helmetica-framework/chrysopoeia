@@ -65,7 +65,7 @@ func (suite *E2ESuite) TestCustomHealth() {
 		),
 	)
 
-	tests := []string{"Ready", "Progressing", "Error", "InstallFailed-healthcheck-fail", "InstallFailed-yaml-syntax-error"}
+	tests := []string{"Ready", "Progressing", "Error", "InvalidCELExpression", "InstallFailed-healthcheck-fail", "InstallFailed-yaml-syntax-error"}
 	for _, instance := range tests {
 		claim := new(unstructured.Unstructured)
 		claim.SetGroupVersionKind(schema.GroupVersionKind{

@@ -180,7 +180,7 @@ func (r *ReleaseController) releaseAndUpdateStatus(ctx context.Context, claim un
 		}
 		return err
 	}
-	if release.GetAnnotations()["chrysopoeia.io/revision-name"] != revision.GetName() || release.Generation > release.Status.LastAttemptedGeneration {
+	if release.GetAnnotations()["chrysopoeia.io/revision-name"] != revision.GetName() || release.Generation > max(release.Status.LastAttemptedGeneration, release.Status.ObservedGeneration) {
 		status = "Pending"
 		return nil
 	}

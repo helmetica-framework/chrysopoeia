@@ -1,0 +1,10 @@
+---
+apiVersion: chrysopoeia.helmetica.io/v1
+kind: CustomHealthCheck
+metadata:
+  name: readiness-canary
+spec:
+  exprs:
+    - apiVersion: v1
+      kind: ConfigMap
+      current: 'true ||'
