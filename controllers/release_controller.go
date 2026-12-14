@@ -4,15 +4,25 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
+	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
 	helmv2 "github.com/fluxcd/helm-controller/api/v2"
+	"github.com/fluxcd/pkg/apis/kustomize"
 	fluxmeta "github.com/fluxcd/pkg/apis/meta"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
+	"go.yaml.in/yaml/v4"
+	chartcommon "helm.sh/helm/v4/pkg/chart/common"
+	chartcommonutil "helm.sh/helm/v4/pkg/chart/common/util"
+	chartv2util "helm.sh/helm/v4/pkg/chart/v2/util"
+	"helm.sh/helm/v4/pkg/engine"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -45,11 +55,14 @@ type ReleaseController struct {
 
 	// GVK is the GroupVersionKind of the resource that this controller manages.
 	GVK schema.GroupVersionKind
+
+	SourceControllerHostnameOverride string
 }
 
 //+kubebuilder:rbac:groups="",resources=namespaces,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch
 //+kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;update;patch
+//+kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 //+kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles;roles;rolebindings;clusterrolebindings,verbs=get;list;watch;create;update;patch
 
 //+kubebuilder:rbac:groups=chrysopoeia.helmetica.io,resources=claimrevisions,verbs=get;list;watch
@@ -60,8 +73,12 @@ type ReleaseController struct {
 
 const InstanceCleanupFinalizer = "chrysopoeia.io/instance-cleanup"
 
-func NewReleaseController() DynamicReconciler {
-	return &ReleaseController{}
+func NewReleaseController(sourceControllerHostnameOverride string) func() DynamicReconciler {
+	return func() DynamicReconciler {
+		return &ReleaseController{
+			SourceControllerHostnameOverride: sourceControllerHostnameOverride,
+		}
+	}
 }
 
 func (r *ReleaseController) Reconcile(ctx context.Context, req reconcile.Request) (res ctrl.Result, err error) {
@@ -92,16 +109,6 @@ func (r *ReleaseController) Reconcile(ctx context.Context, req reconcile.Request
 	if err := r.patchFinalizers(ctx, &claim, []string{InstanceCleanupFinalizer}); err != nil {
 		return ctrl.Result{}, fmt.Errorf("failed to add finalizer %q: %w", InstanceCleanupFinalizer, err)
 	}
-	{
-		var ns corev1.Namespace
-		if err := r.Get(ctx, client.ObjectKey{Name: instanceNSName}, &ns); err != nil && !apierrors.IsNotFound(err) {
-			return ctrl.Result{}, fmt.Errorf("unknown error retrieving namespace for deletion check %s: %w", instanceNSName, err)
-		}
-		if !ns.DeletionTimestamp.IsZero() {
-			l.Info("Previous release is being deleted, skipping release until deletion is complete", "namespace", instanceNSName)
-			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
-		}
-	}
 
 	var revisions chrysopoeiav1.ClaimRevisionList
 	if err := r.List(ctx, &revisions, client.InNamespace(req.Namespace), client.MatchingFields{ownerUIDField: string(claim.GetUID())}); err != nil {
@@ -115,61 +122,88 @@ func (r *ReleaseController) Reconcile(ctx context.Context, req reconcile.Request
 	}
 	revision := revisions.Items[0]
 
+	return ctrl.Result{}, r.releaseAndUpdateStatus(ctx, claim, instanceNSName, revision)
+}
+
+func (r *ReleaseController) releaseAndUpdateStatus(ctx context.Context, claim unstructured.Unstructured, instanceNSName string, revision chrysopoeiav1.ClaimRevision) (retErr error) {
+	var status string
+	// the appliedRevision will only be set once the revision is observed in the release
+	var revisionSeen bool
+	var drifted bool
+
+	defer func() {
+		if retErr != nil && status == "" {
+			status = "Error"
+		} else if status == "" {
+			status = "Unknown"
+		}
+		if retErr != nil {
+			r.Recorder.Eventf(&claim, nil, corev1.EventTypeWarning, "ReleaseError", "ReleaseSync", "Failed to release: %s", retErr)
+		}
+		releaseStatusPatch := emptyUnstructured(&claim)
+		releaseStatusPatchErr := errors.Join(
+			unstructured.SetNestedField(releaseStatusPatch.Object, status, "status", "releaseStatus"),
+			unstructured.SetNestedField(releaseStatusPatch.Object, instanceNSName, "status", "instanceNamespace"),
+			r.Status().Apply(ctx, client.ApplyConfigurationFromUnstructured(releaseStatusPatch), client.FieldOwner("chrysopoeia:release-controller:status:release"), client.ForceOwnership),
+		)
+
+		var revisionStatusPatchErr error
+		if revisionSeen {
+			revisionStatusPatch := emptyUnstructured(&claim)
+			revisionStatusPatchErr = errors.Join(
+				unstructured.SetNestedField(revisionStatusPatch.Object, revision.GetName(), "status", "appliedRevision"),
+				unstructured.SetNestedField(revisionStatusPatch.Object, drifted, "status", "driftDetected"),
+				r.Status().Apply(ctx, client.ApplyConfigurationFromUnstructured(revisionStatusPatch), client.FieldOwner("chrysopoeia:release-controller:status:revision"), client.ForceOwnership),
+			)
+		}
+
+		retErr = errors.Join(retErr, revisionStatusPatchErr, releaseStatusPatchErr)
+	}()
+
 	_, digest, found := strings.Cut(revision.Spec.Version, "@")
 	if !found {
-		return ctrl.Result{}, fmt.Errorf("invalid version format: %s", revision.Spec.Version)
+		return fmt.Errorf("invalid version format: %s", revision.Spec.Version)
 	}
 
 	if err := r.ensureRelease(ctx, claim, instanceNSName, digest, revision); err != nil {
-		return ctrl.Result{}, err
+		if errors.Is(err, errArtifactNotReady) {
+			status = "OCIRepositoryError"
+		}
+		return err
 	}
 
 	var release helmv2.HelmRelease
 	if err := r.Get(ctx, client.ObjectKey{Namespace: instanceNSName, Name: claim.GetName()}, &release); err != nil {
 		if apierrors.IsNotFound(err) {
-			return ctrl.Result{}, nil
+			status = "Pending"
+			return nil
 		}
-		return ctrl.Result{}, err
+		return err
 	}
-	if release.GetAnnotations()["chrysopoeia.io/revision-name"] != revision.GetName() {
-		// Cache has not yet caught up
-		return ctrl.Result{}, nil
-	}
-
-	status := "Unknown"
-	if release.Generation > release.Status.ObservedGeneration {
+	if release.GetAnnotations()["chrysopoeia.io/revision-name"] != revision.GetName() || release.Generation > max(release.Status.LastAttemptedGeneration, release.Status.ObservedGeneration) {
 		status = "Pending"
-	} else {
-		cond := apimeta.FindStatusCondition(release.Status.Conditions, "Ready")
-		if cond != nil {
-			if cond.Status == metav1.ConditionTrue {
-				status = "Ready"
-			} else {
-				status = cond.Reason
-			}
+		return nil
+	}
+	revisionSeen = true
+	drifted = apimeta.IsStatusConditionTrue(release.Status.Conditions, helmv2.DriftedCondition)
+
+	if cond := apimeta.FindStatusCondition(release.Status.Conditions, "Ready"); cond != nil {
+		if cond.Status == metav1.ConditionTrue {
+			status = "Ready"
+		} else {
+			status = cond.Reason
 		}
 	}
 
-	drifted := apimeta.IsStatusConditionTrue(release.Status.Conditions, helmv2.DriftedCondition)
+	return nil
+}
 
-	statusPatch := &unstructured.Unstructured{}
-	statusPatch.SetGroupVersionKind(claim.GroupVersionKind())
-	statusPatch.SetName(claim.GetName())
-	statusPatch.SetNamespace(claim.GetNamespace())
-	if err := errors.Join(
-		unstructured.SetNestedField(statusPatch.Object, status, "status", "releaseStatus"),
-		unstructured.SetNestedField(statusPatch.Object, revision.GetName(), "status", "appliedRevision"),
-		unstructured.SetNestedField(statusPatch.Object, drifted, "status", "driftDetected"),
-		unstructured.SetNestedField(statusPatch.Object, instanceNSName, "status", "instanceNamespace"),
-	); err != nil {
-		return ctrl.Result{}, err
-	}
-
-	if err := r.Status().Apply(ctx, client.ApplyConfigurationFromUnstructured(statusPatch), client.FieldOwner("chrysopoeia:release-controller:status")); err != nil {
-		return ctrl.Result{}, err
-	}
-
-	return ctrl.Result{}, nil
+func emptyUnstructured(o client.Object) *unstructured.Unstructured {
+	u := &unstructured.Unstructured{}
+	u.SetGroupVersionKind(o.GetObjectKind().GroupVersionKind())
+	u.SetName(o.GetName())
+	u.SetNamespace(o.GetNamespace())
+	return u
 }
 
 func (r *ReleaseController) patchFinalizers(ctx context.Context, claimRef client.Object, finalizers []string) error {
@@ -499,13 +533,31 @@ func (r *ReleaseController) ensureRelease(ctx context.Context, instance unstruct
 		return err
 	}
 
+	releaseName := instance.GetName()
+	helmReleaseName := releaseName
+	if len(helmReleaseName) > 53 {
+		sum := sha256.Sum256([]byte(helmReleaseName))
+		helmReleaseName = fmt.Sprintf("%s-%x", helmReleaseName[:40], sum[:6])
+	}
+	releaseOptions, err := r.renderChartAndParseReleaseOptions(ctx, helmReleaseName, types.NamespacedName{Namespace: helmNSName, Name: artifactName}, revision)
+	if err != nil {
+		if errors.Is(err, errNonFinalArtifactNotReady) {
+			return nil
+		}
+		return err
+	}
+
 	crdStrategy := helmv2.Skip
 	if isProvider {
 		crdStrategy = helmv2.CreateReplace
 	}
 	// https://fluxcd.io/flux/components/helm/helmreleases/#recommended-settings
 	release := &helmv2.HelmRelease{
+		Name:      releaseName,
+		Namespace: helmNSName,
 		Spec: helmv2.HelmReleaseSpec{
+			// Use the same effective Helm release name as the pre-render.
+			ReleaseName: helmReleaseName,
 			ChartRef: &helmv2.CrossNamespaceSourceReference{
 				APIVersion: artifact.APIVersion,
 				Kind:       artifact.Kind,
@@ -535,11 +587,10 @@ func (r *ReleaseController) ensureRelease(ctx context.Context, instance unstruct
 				},
 				CRDs: crdStrategy,
 			},
+			HealthCheckExprs: releaseOptions.healthCheckExprs,
 		},
 	}
 	release.SetGroupVersionKind(helmv2.GroupVersion.WithKind("HelmRelease"))
-	release.SetNamespace(helmNSName)
-	release.SetName(instance.GetName())
 	release.SetAnnotations(commonAnnotations)
 	helmLabels := map[string]string{"chrysopoeia.io/managed": ""}
 	maps.Copy(helmLabels, commonLabels)
@@ -556,6 +607,121 @@ func (r *ReleaseController) ensureRelease(ctx context.Context, instance unstruct
 		return err
 	}
 	return nil
+}
+
+type releaseOptions struct {
+	healthCheckExprs []kustomize.CustomHealthCheck
+}
+
+var errNonFinalArtifactNotReady = errors.New("artifact progressing")
+var errArtifactNotReady = errors.New("artifact failing")
+
+// renderChartAndParseReleaseOptions fetches the Helm chart from the specified OCI repository,
+// renders it with the provided values, and parses any custom health checks from the rendered templates.
+// It returns [errNonFinalArtifactNotReady] if the artifact is still progressing and not yet ready.
+// If the artifact has failed, it returns [errArtifactNotReady].
+func (r *ReleaseController) renderChartAndParseReleaseOptions(
+	ctx context.Context,
+	releaseName string,
+	artifactRef types.NamespacedName,
+	revision chrysopoeiav1.ClaimRevision,
+) (*releaseOptions, error) {
+	l := log.FromContext(ctx).WithName("ReleaseController.renderChartAndParseReleaseOptions").WithValues("artifact", artifactRef)
+
+	afs := sourcev1.OCIRepository{}
+	if err := r.Get(ctx, artifactRef, &afs); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, fmt.Errorf("OCIRepository %s/%s not found: %w", artifactRef.Namespace, artifactRef.Name, errNonFinalArtifactNotReady)
+		}
+		return nil, err
+	}
+	// From what I was able to observe, the "Ready" condition being False indicates a likely final state for the artifact.
+	if condition := apimeta.FindStatusCondition(afs.Status.Conditions, "Ready"); condition != nil && condition.Status == metav1.ConditionFalse {
+		return nil, fmt.Errorf("OCIRepository %s/%s is not ready: (%s) %s: %w", afs.Namespace, afs.Name, condition.Reason, condition.Message, errArtifactNotReady)
+	}
+	if afs.Status.URL == "" {
+		return nil, fmt.Errorf("OCIRepository %s/%s URL missing: %w", afs.Namespace, afs.Name, errNonFinalArtifactNotReady)
+	}
+	chart, err := fetchChart(ctx, afs.Status.URL, r.SourceControllerHostnameOverride)
+	if err != nil {
+		return nil, err
+	}
+
+	vals := make(map[string]any)
+	if len(revision.Spec.Values.Raw) > 0 {
+		if err := json.Unmarshal(revision.Spec.Values.Raw, &vals); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal values for pre-render: %w", err)
+		}
+	}
+
+	if err := chartv2util.ProcessDependencies(chart, vals); err != nil {
+		return nil, fmt.Errorf("failed to process dependencies: %w", err)
+	}
+
+	caps := chartcommon.DefaultCapabilities.Copy()
+	caps.APIVersions = append(caps.APIVersions, chrysopoeiav1.GroupVersion.String())
+	renderVals, err := chartcommonutil.ToRenderValues(chart, vals, chartcommon.ReleaseOptions{
+		Name:      releaseName,
+		Namespace: artifactRef.Namespace,
+	}, caps)
+	if err != nil {
+		return nil, fmt.Errorf("failed to prepare values for pre-render: %w", err)
+	}
+
+	prerender, err := engine.Render(chart, renderVals)
+	if err != nil {
+		return nil, fmt.Errorf("failed pre-render: %w", err)
+	}
+	parseErrs := make([]error, 0)
+	customHealthChecks := make([]chrysopoeiav1.CustomHealthCheck, 0)
+	filesnames := slices.Collect(maps.Keys(prerender))
+	slices.Sort(filesnames)
+	for _, filename := range filesnames {
+		yml := prerender[filename]
+		if filepath.Base(filename) == "NOTES.txt" {
+			continue
+		}
+		loader, err := yaml.NewLoader(strings.NewReader(yml))
+		if err != nil {
+			return nil, fmt.Errorf("failed pre-render: %w", err)
+		}
+		for i := 0; true; i++ {
+			var doc map[string]any
+			if err := loader.Load(&doc); err == io.EOF {
+				break
+			} else if err != nil {
+				parseErrs = append(parseErrs, fmt.Errorf("%s:%d: %w", filename, i, err))
+				if _, ok := errors.AsType[*yaml.LoadErrors](err); ok {
+					continue
+				}
+				// Syntax errors can leave the loader at the same position indefinitely.
+				break
+			}
+
+			switch new(unstructured.Unstructured{Object: doc}).GetObjectKind().GroupVersionKind() {
+			case chrysopoeiav1.SchemeGroupVersion.WithKind("CustomHealthCheck"):
+				jsonRaw, err := json.Marshal(doc)
+				if err != nil {
+					return nil, fmt.Errorf("failed to marshal YAML doc: %w", err)
+				}
+				var chc chrysopoeiav1.CustomHealthCheck
+				if err := json.Unmarshal(jsonRaw, &chc); err != nil {
+					return nil, fmt.Errorf("failed to unmarshal YAML doc into CustomHealthCheck: %w", err)
+				}
+				customHealthChecks = append(customHealthChecks, chc)
+			}
+		}
+	}
+	if err := errors.Join(parseErrs...); err != nil {
+		l.Info("Skipped some documents due to parse errors", "error", err)
+	}
+
+	var checks []kustomize.CustomHealthCheck
+	for _, chc := range customHealthChecks {
+		checks = append(checks, chc.Spec.Exprs...)
+	}
+
+	return &releaseOptions{healthCheckExprs: checks}, nil
 }
 
 // appuioNamespaceLabels returns a map of labels that are required on the APPUiO platform for its multi-tenant feautures.
@@ -585,7 +751,7 @@ func (r *ReleaseController) ControllerName() string {
 func (r *ReleaseController) SetupDynamicControllerWithWatches(dynCtrl controller.TypedController[reconcile.Request], mgr ctrl.Manager, gvk schema.GroupVersionKind) error {
 	r.Client = mgr.GetClient()
 	r.Scheme = mgr.GetScheme()
-	r.Recorder = mgr.GetEventRecorder(fmt.Sprintf("%s-%s-%s-%s", r.ControllerName(), gvk.Group, gvk.Version, gvk.Kind))
+	r.Recorder = mgr.GetEventRecorder(eventRecorderName(r.ControllerName(), gvk))
 	r.GVK = gvk
 
 	target := &unstructured.Unstructured{}
@@ -604,6 +770,11 @@ func (r *ReleaseController) SetupDynamicControllerWithWatches(dynCtrl controller
 	}
 	if err := dynCtrl.Watch(source.TypedKind(mgr.GetCache(), &helmv2.HelmRelease{}, handler.TypedEnqueueRequestsFromMapFunc(func(ctx context.Context, hr *helmv2.HelmRelease) []reconcile.Request {
 		return mapFromClaimAnnotations(ctx, hr)
+	}))); err != nil {
+		return fmt.Errorf("failed to watch HelmRelease resource: %w", err)
+	}
+	if err := dynCtrl.Watch(source.TypedKind(mgr.GetCache(), &sourcev1.OCIRepository{}, handler.TypedEnqueueRequestsFromMapFunc(func(ctx context.Context, or *sourcev1.OCIRepository) []reconcile.Request {
+		return mapFromClaimAnnotations(ctx, or)
 	}))); err != nil {
 		return fmt.Errorf("failed to watch HelmRelease resource: %w", err)
 	}

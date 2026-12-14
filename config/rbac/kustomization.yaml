@@ -22,3 +22,6 @@ resources:
 - metrics_reader_role.yaml
 # Users should be able to view claimrevisions, so we aggregate the view role to include our claimrevision-view role.
 - claimrevision_view_aggregate_roles.yaml
+# CustomHealthChecks can be contained within charts managed by this controller to control the charts lifecycle.
+# The Helm controller by default gets admin privileges, these roles allow the controller to function by default.
+- customhealthcheck_aggregate_roles.yaml

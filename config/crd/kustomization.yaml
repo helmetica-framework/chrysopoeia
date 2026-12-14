@@ -6,6 +6,7 @@ resources:
 - bases/chrysopoeia.helmetica.io_claimrevisions.yaml
 - bases/chrysopoeia.helmetica.io_dependencygroups.yaml
 - bases/chrysopoeia.helmetica.io_operatorharnesses.yaml
+- bases/chrysopoeia.helmetica.io_customhealthchecks.yaml
 #+kubebuilder:scaffold:crdkustomizeresource
 
 # the following config is for teaching kustomize how to do kustomization for CRDs.

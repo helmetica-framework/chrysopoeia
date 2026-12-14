@@ -1,2 +1,3 @@
 # the chart renders whatever into this value.
+# The chart calls tpl on this value so you can pass template expressions here.
 raw: ""

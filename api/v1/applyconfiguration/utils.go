@@ -28,6 +28,10 @@ func ForKind(kind schema.GroupVersionKind) interface{} {
 		return &apiv1.ClaimRevisionApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("ClaimRevisionSpec"):
 		return &apiv1.ClaimRevisionSpecApplyConfiguration{}
+	case v1.SchemeGroupVersion.WithKind("CustomHealthCheck"):
+		return &apiv1.CustomHealthCheckApplyConfiguration{}
+	case v1.SchemeGroupVersion.WithKind("CustomHealthCheckSpec"):
+		return &apiv1.CustomHealthCheckSpecApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("DependencyGroup"):
 		return &apiv1.DependencyGroupApplyConfiguration{}
 	case v1.SchemeGroupVersion.WithKind("DependencyGroupCRD"):

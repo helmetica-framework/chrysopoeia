@@ -12,7 +12,6 @@ import (
 	"os"
 	"os/exec"
 	"path"
-	"strings"
 	"testing"
 
 	homunculusv1ac "github.com/helmetica-framework/chrysopoeia/test/e2e/testcontroller/api/v1/applyconfiguration/api/v1"
@@ -22,7 +21,6 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	corev1ac "k8s.io/client-go/applyconfigurations/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/kustomize/api/krusty"
 	kustomizeapi "sigs.k8s.io/kustomize/api/types"
@@ -34,69 +32,9 @@ import (
 )
 
 func (suite *E2ESuite) TestInstallOperatorBasedService() {
-	suite.T().Log("Building test chart...")
-	cmd := exec.Command(
-		"helm",
-		"package",
-		path.Join(suite.projectDir, "test/e2e/testdata/proxychart"),
-	)
-	cmd.Dir = suite.buildDir
-	requireRun(suite.T(), cmd)
-
-	suite.T().Log("Uploading test chart...")
-	caFile := path.Join(suite.buildDir, "oci-registry-ca.crt")
-	require.NoError(suite.T(), os.WriteFile(caFile, suite.ociRegistryCert, 0644))
-	requireRun(suite.T(), exec.Command(
-		"helm",
-		"push",
-		fmt.Sprintf("%s/proxychart-0.1.0.tgz", suite.buildDir),
-		fmt.Sprintf("oci://localhost:%d/charts", suite.ociRegistryPort),
-		"--ca-file", caFile,
-	))
+	fluxinfo := suite.buildAndUploadProxyChart()
 
 	suite.T().Log("Registering ClaimDefinition...")
-	suite.requireApply(
-		corev1ac.Secret("oci-registry-ca", "chrysopoeia-system").
-			WithStringData(map[string]string{
-				"ca.crt": string(suite.ociRegistryCert),
-			}),
-		client.FieldOwner("e2e-test"))
-
-	fluxConf := `
----
-apiVersion: image.toolkit.fluxcd.io/v1
-kind: ImageRepository
-metadata:
-  name: proxychart
-spec:
-  exclusionList:
-  - ^.*\.sig$
-  - ^sha256-.+$
-  image: registry.oci-registry-system.svc:5000/charts/proxychart
-  interval: 12h
-  provider: generic
-  certSecretRef:
-    name: oci-registry-ca
----
-apiVersion: source.toolkit.fluxcd.io/v1
-kind: OCIRepository
-metadata:
-  name: proxychart
-spec:
-  interval: 12h
-  provider: generic
-  ref:
-    semver: 0.1.0
-  timeout: 60s
-  url: oci://registry.oci-registry-system.svc:5000/charts/proxychart
-  certSecretRef:
-    name: oci-registry-ca
-`
-	requireRun(suite.T(),
-		cmdWithStdin(suite.T(), strings.NewReader(fluxConf),
-			"kubectl", "apply", "-f", "-", "-n", "chrysopoeia-system"),
-	)
-
 	type claimInfo struct {
 		claim           client.Object
 		claimInstanceNs string
@@ -114,23 +52,23 @@ spec:
 				).
 				WithReference(
 					chrysopoeiav1ac.SourceReference().
-						WithAPIVersion("source.toolkit.fluxcd.io/v1").
-						WithKind("OCIRepository").
-						WithName("proxychart"),
+						WithAPIVersion(fluxinfo.RepositoryGVK.GroupVersion().String()).
+						WithKind(fluxinfo.RepositoryGVK.Kind).
+						WithName(fluxinfo.RepositoryName),
 				).
 				WithVersionDiscovery(
 					chrysopoeiav1ac.VersionDiscovery().
 						WithReference(
 							chrysopoeiav1ac.DiscoveryReference().
-								WithAPIVersion("image.toolkit.fluxcd.io/v1").
-								WithKind("ImageRepository").
-								WithName("proxychart")),
+								WithAPIVersion(fluxinfo.VersionDiscoveryGVK.GroupVersion().String()).
+								WithKind(fluxinfo.VersionDiscoveryGVK.Kind).
+								WithName(fluxinfo.VersionDiscoveryName)),
 				)
 
 			apply := func(spec *chrysopoeiav1ac.ClaimDefinitionSpecApplyConfiguration) {
 				suite.requireApply(
 					chrysopoeiav1ac.
-						ClaimDefinition(fmt.Sprintf("%s-%d", role, groupN), "chrysopoeia-system").
+						ClaimDefinition(fmt.Sprintf("%s-%d", role, groupN), fluxinfo.Namespace).
 						WithSpec(spec),
 					client.FieldOwner("e2e-test"))
 

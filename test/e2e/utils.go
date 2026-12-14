@@ -4,6 +4,7 @@
 package e2e
 
 import (
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -194,19 +195,29 @@ func getProjectDir(t *testing.T) string {
 	return strings.ReplaceAll(wd, "/test/e2e", "")
 }
 
-// tmpNamespace creates a temporary namespace and returns its name
+var tmpNsTrackMux sync.Mutex
+var tmpNsTrack = make(map[string]int)
+
+// tmpNamespace creates a temporary namespace and returns its name.
+// The names are derived from the test name and a counter to ensure uniqueness.
+// They are stable across multiple test runs within the same test.
 func tmpNamespace(t *testing.T) string {
 	t.Helper()
 
+	sha := sha256.Sum256([]byte(t.Name()))
+	name := fmt.Sprintf("e2e-tmp-%x", sha[:8])
+	tmpNsTrackMux.Lock()
+	tmpNsTrack[name]++
+	name = fmt.Sprintf("%s-%02d", name, tmpNsTrack[name])
+	tmpNsTrackMux.Unlock()
+
 	cmd := exec.Command("kubectl", "create", "-f", "-", "-ojsonpath={.metadata.name}")
-	cmd.Stdin = strings.NewReader(`
+	cmd.Stdin = strings.NewReader(fmt.Sprintf(`
 apiVersion: v1
 kind: Namespace
 metadata:
-  generateName: chrysopoeia-e2e-
-  annotations:
-    environment: e2e-test
-`)
+  name: "%s"
+`, name))
 	return strings.TrimSpace(requireRun(t, cmd))
 }
 
