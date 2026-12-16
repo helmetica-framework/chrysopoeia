@@ -23,4 +23,5 @@ spec:
         insecureSkipVerify: true
   selector:
     matchLabels:
+      app.kubernetes.io/name: chrysopoeia
       control-plane: controller-manager
