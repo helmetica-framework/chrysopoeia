@@ -6,13 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/fluxcd/pkg/apis/meta"
+	fluxmeta "github.com/fluxcd/pkg/apis/meta"
 	sourcev1 "github.com/fluxcd/source-controller/api/v1"
 	helmutil "helm.sh/helm/v4/pkg/chart/common/util"
 	corev1 "k8s.io/api/core/v1"
@@ -26,6 +25,7 @@ import (
 	corev1ac "k8s.io/client-go/applyconfigurations/core/v1"
 	metav1ac "k8s.io/client-go/applyconfigurations/meta/v1"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
@@ -202,14 +202,6 @@ func (r *RevisionManager) Reconcile(ctx context.Context, req reconcile.Request) 
 		return ctrl.Result{}, nil
 	}
 
-	// Everything this reconcile learns about the claim is recorded on the in-memory object and
-	// written once, at the end or on the way out. NestedMap returns a deep copy, so this snapshot
-	// stays put while the object below is edited.
-	statusBefore, _, err := unstructured.NestedMap(claim.Object, "status")
-	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("failed to read the status of the claim: %w", err)
-	}
-
 	ociUrl, _, err := unstructured.NestedString(claim.Object, "spec", "ociUrl")
 	if err != nil {
 		l.Error(err, "Failed to get ociUrl from instance")
@@ -263,7 +255,7 @@ func (r *RevisionManager) Reconcile(ctx context.Context, req reconcile.Request) 
 		l.Error(err, "Failed to ensure OCIRepository")
 		return ctrl.Result{}, err
 	}
-	if !apimeta.IsStatusConditionTrue(ociRepo.Status.Conditions, "Ready") {
+	if !apimeta.IsStatusConditionTrue(ociRepo.Status.Conditions, "Ready") || ptr.Deref(ociRepo.Status.Artifact, fluxmeta.Artifact{}).Revision == "" {
 		l.Info("OCIRepository not yet ready, requeuing")
 		return ctrl.Result{}, nil
 	}
@@ -283,15 +275,9 @@ func (r *RevisionManager) Reconcile(ctx context.Context, req reconcile.Request) 
 	})
 	if err != nil {
 		l.Error(err, "Failed to resolve the values of the claim")
-		if cerr := recordValuesResolved(&claim, err); cerr != nil {
-			return ctrl.Result{}, errors.Join(err, cerr)
-		}
-		if ferr := r.flushClaimStatus(ctx, &claim, statusBefore); ferr != nil {
-			return ctrl.Result{}, errors.Join(err, ferr)
-		}
-		return ctrl.Result{}, err
+		return ctrl.Result{}, errors.Join(err, r.recordValuesResolved(ctx, &claim, err))
 	}
-	if err := recordValuesResolved(&claim, nil); err != nil {
+	if err := r.recordValuesResolved(ctx, &claim, nil); err != nil {
 		return ctrl.Result{}, err
 	}
 
@@ -345,12 +331,17 @@ func (r *RevisionManager) Reconcile(ctx context.Context, req reconcile.Request) 
 		return ctrl.Result{}, err
 	}
 
-	if err := unstructured.SetNestedField(claim.Object, revName, "status", "latestRevision"); err != nil {
-		return ctrl.Result{}, fmt.Errorf("failed to set latestRevision in instance status: %w", err)
-	}
-	if err := r.flushClaimStatus(ctx, &claim, statusBefore); err != nil {
-		l.Error(err, "Failed to update instance status")
-		return ctrl.Result{}, err
+	{
+		lrPatch := new(unstructured.Unstructured)
+		lrPatch.SetGroupVersionKind(claim.GroupVersionKind())
+		lrPatch.SetName(claim.GetName())
+		lrPatch.SetNamespace(claim.GetNamespace())
+		if err := unstructured.SetNestedField(lrPatch.Object, revName, "status", "latestRevision"); err != nil {
+			return ctrl.Result{}, err
+		}
+		if err := r.Client.Status().Apply(ctx, client.ApplyConfigurationFromUnstructured(lrPatch), client.FieldOwner("chrysopoeia:revision-controller:latestRevision"), client.ForceOwnership); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 
 	return ctrl.Result{}, nil
@@ -443,7 +434,7 @@ func (r *RevisionManager) ensureOCIRepository(ctx context.Context, instance unst
 	ociRepo.Spec.Reference = &sourcev1.OCIRepositoryRef{Tag: version}
 	ociRepo.Spec.Interval = &metav1.Duration{Duration: 24 * time.Hour}
 	if refCertSecret {
-		ociRepo.Spec.CertSecretRef = &meta.LocalObjectReference{Name: repoName}
+		ociRepo.Spec.CertSecretRef = &fluxmeta.LocalObjectReference{Name: repoName}
 	}
 
 	if err := controllerutil.SetOwnerReference(&instance, &ociRepo, r.Scheme); err != nil {
@@ -550,52 +541,47 @@ func compareInt(a, b int) int {
 	}
 }
 
-// setClaimCondition sets cond on the claim's status, replacing an existing condition of the same
-// type and stamping the claim's current generation into ObservedGeneration.
-//
-// It edits the object in memory only; the caller writes it back. Only status.conditions is
-// touched, so the fields the release controller owns survive. A status.conditions that is present
-// but malformed is an error rather than a silent reset: overwriting it would drop conditions
-// another controller wrote.
-func setClaimCondition(claim *unstructured.Unstructured, cond metav1.Condition) error {
-	raw, found, err := unstructured.NestedFieldNoCopy(claim.Object, "status", "conditions")
-	if err != nil {
-		return fmt.Errorf("failed to read the conditions of the claim: %w", err)
+func (r *RevisionManager) applyClaimCondition(ctx context.Context, claim *unstructured.Unstructured, cond metav1.Condition, fieldOwner string) error {
+	oldCond := findUnstructuredConditionInClaim(claim, cond.Type)
+	if oldCond != nil && oldCond.Status == cond.Status {
+		cond.LastTransitionTime = oldCond.LastTransitionTime
+	} else {
+		cond.LastTransitionTime = metav1.Now()
 	}
-
-	var conditions []metav1.Condition
-	if found {
-		list, ok := raw.([]any)
-		if !ok {
-			return fmt.Errorf("the claim's status.conditions is a %T, not a list", raw)
-		}
-		for i, item := range list {
-			object, ok := item.(map[string]any)
-			if !ok {
-				return fmt.Errorf("the claim's status.conditions[%d] is a %T, not an object", i, item)
-			}
-			var existing metav1.Condition
-			if err := runtime.DefaultUnstructuredConverter.FromUnstructured(object, &existing); err != nil {
-				return fmt.Errorf("failed to read the claim's status.conditions[%d]: %w", i, err)
-			}
-			conditions = append(conditions, existing)
-		}
-	}
-
 	cond.ObservedGeneration = claim.GetGeneration()
 
-	apimeta.SetStatusCondition(&conditions, cond)
-
-	updated := make([]any, 0, len(conditions))
-	for i := range conditions {
-		object, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&conditions[i])
-		if err != nil {
-			return fmt.Errorf("failed to write the condition %q of the claim: %w", conditions[i].Type, err)
-		}
-		updated = append(updated, object)
+	patch := new(unstructured.Unstructured)
+	patch.SetGroupVersionKind(claim.GroupVersionKind())
+	patch.SetName(claim.GetName())
+	patch.SetNamespace(claim.GetNamespace())
+	serializedCond, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&cond)
+	if err != nil {
+		return fmt.Errorf("failed to write the condition %q of the claim: %w", cond.Type, err)
+	}
+	if err := unstructured.SetNestedSlice(patch.Object, []any{serializedCond}, "status", "conditions"); err != nil {
+		return fmt.Errorf("failed to set the condition %q on the patch: %w", cond.Type, err)
 	}
 
-	return unstructured.SetNestedSlice(claim.Object, updated, "status", "conditions")
+	if err := r.Status().Apply(ctx, client.ApplyConfigurationFromUnstructured(patch), client.FieldOwner(fieldOwner), client.ForceOwnership); err != nil {
+		return fmt.Errorf("failed to patch claim with condition %q: %w", cond.Type, err)
+	}
+	return nil
+}
+
+func findUnstructuredConditionInClaim(claim *unstructured.Unstructured, condType string) *metav1.Condition {
+	conditions, _, _ := unstructured.NestedSlice(claim.Object, "status", "conditions")
+
+	for _, c := range conditions {
+		if m, ok := c.(map[string]any); ok {
+			if t, ok := m["type"].(string); ok && t == condType {
+				cond := &metav1.Condition{}
+				if err := runtime.DefaultUnstructuredConverter.FromUnstructured(m, cond); err == nil {
+					return cond
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // recordValuesResolved records on the claim whether its values could be resolved. A nil failure
@@ -603,11 +589,12 @@ func setClaimCondition(claim *unstructured.Unstructured, cond metav1.Condition) 
 //
 // The claim is the chart author's and the user's only view of what went wrong: without this, a
 // broken expression leaves them with no ClaimRevision and no reason for it.
-func recordValuesResolved(claim *unstructured.Unstructured, failure error) error {
+func (r *RevisionManager) recordValuesResolved(ctx context.Context, claim *unstructured.Unstructured, failure error) error {
 	condition := metav1.Condition{
-		Type:   valuesResolvedCondition,
-		Status: metav1.ConditionTrue,
-		Reason: "ValuesResolved",
+		Type:    valuesResolvedCondition,
+		Status:  metav1.ConditionTrue,
+		Reason:  "ValuesResolved",
+		Message: "Values resolved successfully",
 	}
 	if failure != nil {
 		condition.Status = metav1.ConditionFalse
@@ -615,21 +602,8 @@ func recordValuesResolved(claim *unstructured.Unstructured, failure error) error
 		condition.Message = failure.Error()
 	}
 
-	if err := setClaimCondition(claim, condition); err != nil {
+	if err := r.applyClaimCondition(ctx, claim, condition, "chrysopoeia:revision-manager:valuesResolved"); err != nil {
 		return fmt.Errorf("failed to set the %s condition: %w", valuesResolvedCondition, err)
 	}
 	return nil
-}
-
-// flushClaimStatus writes the claim's status if this reconcile changed it, and does nothing if it
-// did not.
-func (r *RevisionManager) flushClaimStatus(ctx context.Context, claim *unstructured.Unstructured, before map[string]any) error {
-	after, _, err := unstructured.NestedMap(claim.Object, "status")
-	if err != nil {
-		return fmt.Errorf("failed to read the status of the claim: %w", err)
-	}
-	if reflect.DeepEqual(before, after) {
-		return nil
-	}
-	return r.Status().Update(ctx, claim)
 }
